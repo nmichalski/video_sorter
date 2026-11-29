@@ -50,4 +50,8 @@ tests/test_video_sorter.sh   # runs the real script against throwaway temp folde
   fired one second after a copy into `New Movies`. Plex's scan then got a looping SMB listing (the
   first 500 names repeated 16 times) and dropped the movies it couldn't see, because Plex's
   "empty trash automatically" is on. See `automount_nas_shares`' `nas-listing-watch`.
+- Each movie is copied into its own `Title (Year)` folder in New Movies (title = the name up to the
+  last year before the first release tag, e.g. `Blade Runner 2049 (2017)`; an existing folder is reused
+  whatever its case). That keeps New Movies under 500 entries, the size the macOS SMB listing fault has
+  needed. TV episodes still go to `Show/Season NN`.
 - Files with the word "sample" in their path, or under 10MB, are skipped as samples.
