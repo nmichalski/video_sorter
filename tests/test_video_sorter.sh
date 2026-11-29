@@ -9,11 +9,29 @@ FAIL=0
 
 setup() {
   T=$(mktemp -d)
-  mkdir -p "$T/downloads" "$T/tv" "$T/movies" "$T/bin"
-  # Stub out macOS banners and Plex calls
+  mkdir -p "$T/downloads" "$T/tv" "$T/movies" "$T/bin" "$T/state"
+  : > "$T/plex_calls"; : > "$T/looping"; : > "$T/plex_down"
+  # Stub out macOS banners
   printf '#!/bin/sh\nexit 0\n' > "$T/bin/osascript"
-  printf '#!/bin/sh\nexit 0\n' > "$T/bin/curl"
+  # Plex: record each refresh URL; fail while $T/plex_down is non-empty
+  cat > "$T/bin/curl" <<EOF
+#!/bin/sh
+for a in "\$@"; do case "\$a" in http*) echo "\$a" >> "$T/plex_calls";; esac; done
+[ -s "$T/plex_down" ] && exit 7
+exit 0
+EOF
+  # ls -f of a folder named in $T/looping returns the SMB fault: the first
+  # names repeated over and over, the rest missing. Everything else is real ls.
+  cat > "$T/bin/ls" <<EOF
+#!/bin/sh
+if [ "\$1" = "-f" ] && grep -qxF "\$2" "$T/looping"; then
+  for r in 1 2 3; do echo .; echo ..; echo "Some Old Movie.mkv"; done
+  exit 0
+fi
+exec /bin/ls "\$@"
+EOF
   chmod +x "$T/bin/"*
+  echo 'PLEX_TOKEN="test-token"' > "$T/config.sh"
 }
 
 teardown() {
@@ -28,11 +46,16 @@ make_video() {
 }
 
 run_sorter() {
-  # $1 = settle window in seconds
+  # $1 = settle window in seconds, $2 = Plex refresh delay in seconds (default 0)
   PATH="$T/bin:$PATH" \
   ORIGIN_DIR="$T/downloads" TV_DESTINATION="$T/tv" MOVIE_DESTINATION="$T/movies" \
-  PIDFILE="$T/sorter.pid" VIDEO_SORTER_CONFIG=/dev/null SETTLE_SECONDS="$1" \
-    "$SCRIPT" > "$T/run.log" 2>&1
+  PIDFILE="$T/sorter.pid" VIDEO_SORTER_CONFIG="$T/config.sh" SETTLE_SECONDS="$1" \
+  REFRESH_DELAY="${2:-0}" STATE_DIR="$T/state" \
+    "$SCRIPT" >> "$T/run.log" 2>&1
+}
+
+refreshes() {  # number of refresh calls for a section
+  grep -c "/library/sections/$1/refresh" "$T/plex_calls" | tr -d ' '
 }
 
 check() {
@@ -130,6 +153,79 @@ setup
 make_video "$T/downloads/The Show S03E07 1080p.mkv"
 run_sorter 0
 check "episode in The Show/Season 03" test -e "$T/tv/The Show/Season 03/The Show S03E07 1080p.mkv"
+teardown
+
+echo "Plex is not refreshed right after a copy, only on a later run once the delay has passed"
+setup
+make_video "$T/downloads/New Film 2026.mkv"
+run_sorter 0 300
+check "copied" test -e "$T/movies/New Film 2026.mkv"
+check "no Plex refresh within the delay" test "$(refreshes 1)" = 0
+run_sorter 0 300
+check "still no refresh on the next run inside the delay" test "$(refreshes 1)" = 0
+run_sorter 0 0
+check "movie library refreshed once the delay has passed" test "$(refreshes 1)" = 1
+run_sorter 0 0
+check "refreshed only once per copy" test "$(refreshes 1)" = 1
+teardown
+
+echo "Plex is not refreshed while the destination folder's listing repeats names"
+setup
+make_video "$T/downloads/New Film 2026.mkv"
+echo "$T/movies" > "$T/looping"
+run_sorter 0 0
+run_sorter 0 0
+check "no refresh while the listing is bad" test "$(refreshes 1)" = 0
+: > "$T/looping"
+run_sorter 0 0
+check "refreshed once the listing is healthy again" test "$(refreshes 1)" = 1
+teardown
+
+echo "Plex is not refreshed while the copied file is missing from the folder listing"
+setup
+make_video "$T/downloads/New Film 2026.mkv"
+run_sorter 0 300                       # copy now, refresh later
+# the listing loses the new file (it is still there on disk)
+cat > "$T/bin/ls" <<EOF
+#!/bin/sh
+[ "\$1" = "-f" ] && { /bin/ls -f "\$2" | grep -v "New Film 2026.mkv"; exit 0; }
+exec /bin/ls "\$@"
+EOF
+chmod +x "$T/bin/ls"
+run_sorter 0 0
+check "no refresh while the new file is not listed" test "$(refreshes 1)" = 0
+rm "$T/bin/ls"
+run_sorter 0 0
+check "refreshed once the new file shows up" test "$(refreshes 1)" = 1
+teardown
+
+echo "a failed Plex refresh is retried on the next run"
+setup
+make_video "$T/downloads/New Film 2026.mkv"
+echo down > "$T/plex_down"
+run_sorter 0 0
+check "refresh attempted" test "$(refreshes 1)" = 1
+: > "$T/plex_down"
+run_sorter 0 0
+check "refresh retried after the failure" test "$(refreshes 1)" = 2
+run_sorter 0 0
+check "not retried again after it succeeded" test "$(refreshes 1)" = 2
+teardown
+
+echo "a TV episode refreshes only the TV library"
+setup
+make_video "$T/downloads/The Show S03E07 1080p.mkv"
+run_sorter 0 0
+check "TV library refreshed" test "$(refreshes 3)" = 1
+check "movie library not refreshed" test "$(refreshes 1)" = 0
+teardown
+
+echo "nothing copied means no Plex refresh"
+setup
+make_video "$T/downloads/Some Movie 2019.mkv"
+cp "$T/downloads/Some Movie 2019.mkv" "$T/movies/"   # already on the NAS at the same size
+run_sorter 0 0
+check "no refresh" test "$(refreshes 1)" = 0
 teardown
 
 echo

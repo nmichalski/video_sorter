@@ -16,6 +16,13 @@ MIN_SIZE_BYTES=$((10 * 1024 * 1024))  # 10MB — skip tiny clips (short cartoons
 # old mtime but updates ctime (and the folder's ctime), so ctime is what we watch.
 : "${SETTLE_SECONDS:=120}"
 : "${PIDFILE:=/tmp/video_sorter.pid}"
+# Plex is refreshed on a later run, at least this long after the last copy, and
+# only when the destination folder lists cleanly. On 2026-11-27 and 11-28 a
+# refresh fired the second a copy finished; Plex's scan then got a looping SMB
+# listing (the first 500 names over and over) and dropped the movies it
+# couldn't see. Pending refreshes are kept in STATE_DIR between runs.
+: "${REFRESH_DELAY:=180}"
+: "${STATE_DIR:=$HOME/.local/state/video_sorter}"
 
 CONFIG_FILE="${VIDEO_SORTER_CONFIG:-$(cd "$(dirname "$0")" && pwd)/config.local.sh}"
 [ -f "$CONFIG_FILE" ] && source "$CONFIG_FILE"
@@ -34,10 +41,53 @@ refresh_plex() {
   fi
   local url="http://${PLEX_IP}:32400/library/sections/${section_id}/refresh?X-Plex-Token=${PLEX_TOKEN}"
   if curl -sf --max-time 5 "$url" > /dev/null; then
-    log "└─ Plex: refreshed ${library_name} library"
+    log "Plex: refreshed ${library_name} library"
   else
-    log "└─ Plex: failed to refresh ${library_name} library"
+    log "Plex: failed to refresh ${library_name} library; will retry"
+    return 1
   fi
+}
+
+# NFD -> NFC, so names from the SMB listing compare equal to local names
+nfc() { iconv -f UTF-8-MAC -t UTF-8 2>/dev/null; }
+
+# True when the folder's listing has no repeated names and includes the file.
+# (A file hidden by the SMB fault still opens by path, so only a listing shows it.)
+listed_cleanly() {
+  local file="$1" dir listing
+  dir=$(dirname "$file")
+  listing=$(ls -f "$dir" 2>/dev/null | nfc) || return 1
+  [ -n "$listing" ] || return 1
+  if [ -n "$(printf '%s\n' "$listing" | sort | uniq -d)" ]; then
+    log "Plex: ${dir} lists repeated names (SMB fault); refresh held back"
+    return 1
+  fi
+  if ! printf '%s\n' "$listing" | grep -qxF "$(basename "$file" | nfc)"; then
+    log "Plex: $(basename "$file") not in the ${dir} listing yet; refresh held back"
+    return 1
+  fi
+}
+
+# Remember a copied file; its library gets refreshed on a later run
+queue_refresh() {
+  local section_id="$1" file="$2"
+  mkdir -p "$STATE_DIR"
+  echo "$file" >> "${STATE_DIR}/refresh_pending_${section_id}"
+}
+
+# Refresh a library once its last copy is REFRESH_DELAY old and every file
+# copied into it lists cleanly; otherwise leave it pending for the next run.
+run_pending_refresh() {
+  local section_id="$1" library_name="$2"
+  local pending="${STATE_DIR}/refresh_pending_${section_id}" age file
+  [ -f "$pending" ] || return 0
+  age=$(( $(date +%s) - $(stat -f %m "$pending") ))
+  [ "$age" -lt "$REFRESH_DELAY" ] && return 0
+  while IFS= read -r file; do
+    [ -n "$file" ] || continue
+    listed_cleanly "$file" || return 0
+  done < <(sort -u "$pending")
+  refresh_plex "$section_id" "$library_name" && rm -f "$pending"
 }
 
 # Seconds since anything in the entry (itself, files, subfolders) last changed
@@ -131,8 +181,6 @@ for entry in "${ORIGIN_DIR}"/*; do
   done
 
   all_copied=1
-  copied_movie=0
-  copied_tv=0
   for video_file in "${video_files[@]}"; do
     filename=$(basename "$video_file")
 
@@ -162,7 +210,11 @@ for entry in "${ORIGIN_DIR}"/*; do
     elif [ -n "$destination" ] && [ -d "$destination" ] && cp "$video_file" "${destination}/"; then
       log "└─ copied"
       osascript -e "display notification \"Copied ${filename}\" with title \"Video Sorter\"" 2>/dev/null &
-      if [ "$destination" = "$MOVIE_DESTINATION" ]; then copied_movie=1; else copied_tv=1; fi
+      if [ "$destination" = "$MOVIE_DESTINATION" ]; then
+        queue_refresh "$PLEX_MOVIE_SECTION" "$target"
+      else
+        queue_refresh "$PLEX_TV_SECTION" "$target"
+      fi
     else
       log "└─ ERROR: copy failed for ${filename}"
       all_copied=0
@@ -177,8 +229,9 @@ for entry in "${ORIGIN_DIR}"/*; do
   else
     log "NOT marked as processed (a copy failed; will retry): ${entry_name}"
   fi
-  [ "$copied_movie" -eq 1 ] && refresh_plex "$PLEX_MOVIE_SECTION" "movies_unwatched"
-  [ "$copied_tv" -eq 1 ] && refresh_plex "$PLEX_TV_SECTION" "tv_shows"
 done
+
+run_pending_refresh "$PLEX_MOVIE_SECTION" "movies_unwatched"
+run_pending_refresh "$PLEX_TV_SECTION" "tv_shows"
 
 log "QUITTING: done"

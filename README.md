@@ -1,7 +1,8 @@
 # video_sorter
 
 Auto-sorts Movies & TV Shows from qBittorrent's `completed_downloads` folder into the Plex
-`TV Shows` and `New Movies` folders, then triggers a Plex library refresh.
+`TV Shows` and `New Movies` folders, then triggers a Plex library refresh once the copy
+shows up cleanly in the folder listing.
 
 TV Shows are sorted into folders by Title and then Season, detected from an `SxxEyy` tag.
 Year-based seasons (e.g. `S1952E08`) are supported.
@@ -41,4 +42,12 @@ tests/test_video_sorter.sh   # runs the real script against throwaway temp folde
 - After **every** video in an item is copied, a dot file (`.<name>`) is created next to it in `completed_downloads`;
   that item is never processed again while the dot file exists. If any copy fails, no dot file is
   made and the next run retries the item, skipping files already on the NAS at the same size.
+- Plex is **not** refreshed the moment a copy finishes. Each copied file is queued in
+  `~/.local/state/video_sorter/refresh_pending_<section>`, and a later run refreshes that library
+  once the last copy is `REFRESH_DELAY` old (default 3 min) **and** every queued file's folder lists
+  cleanly: no repeated names, and the new file present. Otherwise the refresh waits for the next run
+  (it logs "refresh held back"). A failed refresh is retried. Why: on 2026-11-27 and 11-28 a refresh
+  fired one second after a copy into `New Movies`. Plex's scan then got a looping SMB listing (the
+  first 500 names repeated 16 times) and dropped the movies it couldn't see, because Plex's
+  "empty trash automatically" is on. See `automount_nas_shares`' `nas-listing-watch`.
 - Files with the word "sample" in their path, or under 10MB, are skipped as samples.
