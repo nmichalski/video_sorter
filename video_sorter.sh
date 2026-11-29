@@ -39,8 +39,9 @@ refresh_plex() {
     log "└─ Plex: no PLEX_TOKEN (missing ${CONFIG_FILE}?); skipped ${library_name} refresh"
     return
   fi
-  local url="http://${PLEX_IP}:32400/library/sections/${section_id}/refresh?X-Plex-Token=${PLEX_TOKEN}"
-  if curl -sf --max-time 5 "$url" > /dev/null; then
+  local url="http://${PLEX_IP}:32400/library/sections/${section_id}/refresh"
+  # Token goes in a header via a curl config on stdin (printf is a builtin), so it never shows in ps
+  if printf 'header = "X-Plex-Token: %s"\n' "$PLEX_TOKEN" | curl -K - -sf --max-time 5 "$url" > /dev/null; then
     log "Plex: refreshed ${library_name} library"
   else
     log "Plex: failed to refresh ${library_name} library; will retry"

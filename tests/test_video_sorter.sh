@@ -10,13 +10,20 @@ FAIL=0
 setup() {
   T=$(mktemp -d)
   mkdir -p "$T/downloads" "$T/tv" "$T/movies" "$T/bin" "$T/state"
-  : > "$T/plex_calls"; : > "$T/looping"; : > "$T/plex_down"
+  : > "$T/plex_calls"; : > "$T/looping"; : > "$T/plex_down"; : > "$T/curl_args"; : > "$T/curl_stdin"
   # Stub out macOS banners
   printf '#!/bin/sh\nexit 0\n' > "$T/bin/osascript"
-  # Plex: record each refresh URL; fail while $T/plex_down is non-empty
+  # Plex: record each refresh URL and every argument; save stdin when given
+  # "-K -" (config on stdin); fail while $T/plex_down is non-empty
   cat > "$T/bin/curl" <<EOF
 #!/bin/sh
-for a in "\$@"; do case "\$a" in http*) echo "\$a" >> "$T/plex_calls";; esac; done
+prev=
+for a in "\$@"; do
+  echo "\$a" >> "$T/curl_args"
+  case "\$a" in http*) echo "\$a" >> "$T/plex_calls";; esac
+  [ "\$prev" = "-K" ] && [ "\$a" = "-" ] && cat >> "$T/curl_stdin"
+  prev="\$a"
+done
 [ -s "$T/plex_down" ] && exit 7
 exit 0
 EOF
@@ -210,6 +217,15 @@ run_sorter 0 0
 check "refresh retried after the failure" test "$(refreshes 1)" = 2
 run_sorter 0 0
 check "not retried again after it succeeded" test "$(refreshes 1)" = 2
+teardown
+
+echo "the Plex token is not on curl's command line, where any process could read it"
+setup
+make_video "$T/downloads/New Film 2026.mkv"
+run_sorter 0 0
+check "movie library refreshed" test "$(refreshes 1)" = 1
+check "token not in any curl argument" bash -c '! grep -qF test-token "$1"' _ "$T/curl_args"
+check "token sent to curl on stdin" grep -qF test-token "$T/curl_stdin"
 teardown
 
 echo "a TV episode refreshes only the TV library"
