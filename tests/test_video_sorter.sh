@@ -83,7 +83,7 @@ make_video "$T/downloads/Shrek 4 Pack/Shrek 2 2004.mkv"
 make_video "$T/downloads/Shrek 4 Pack/Shrek The Third 2007.mkv"
 make_video "$T/downloads/Shrek 4 Pack/Shrek Forever After 2010.mkv"
 run_sorter 0
-check "all four movies copied" test "$(ls "$T/movies" | wc -l | tr -d ' ')" = 4
+check "all four movies copied, each into its own folder" test "$(ls "$T/movies"/*/*.mkv | wc -l | tr -d ' ')" = 4
 check "folder marked as processed" test -e "$T/downloads/.Shrek 4 Pack"
 teardown
 
@@ -103,10 +103,10 @@ echo "a recently written loose video file is left alone; once settled it is copi
 setup
 make_video "$T/downloads/Loose Movie 2020.mkv"
 run_sorter 300
-check "not copied while recent" test ! -e "$T/movies/Loose Movie 2020.mkv"
+check "not copied while recent" test ! -e "$T/movies/Loose Movie (2020)/Loose Movie 2020.mkv"
 check "not marked while recent" test ! -e "$T/downloads/.Loose Movie 2020.mkv"
 run_sorter 0
-check "copied once settled" test -e "$T/movies/Loose Movie 2020.mkv"
+check "copied once settled" test -e "$T/movies/Loose Movie (2020)/Loose Movie 2020.mkv"
 check "marked once settled" test -e "$T/downloads/.Loose Movie 2020.mkv"
 teardown
 
@@ -120,7 +120,7 @@ check "folder not marked after a failed copy" test ! -e "$T/downloads/.Mixed Pac
 chmod u+w "$T/tv"
 run_sorter 0
 check "episode copied on the retry" test -e "$T/tv/Show/Season 02/Show S02E01.mkv"
-check "movie present after the retry" test -e "$T/movies/Some Movie 2019.mkv"
+check "movie present after the retry" test -e "$T/movies/Some Movie (2019)/Some Movie 2019.mkv"
 check "folder marked after the retry succeeds" test -e "$T/downloads/.Mixed Pack"
 teardown
 
@@ -130,11 +130,11 @@ make_video "$T/downloads/Mixed Pack/Some Movie 2019.mkv"
 make_video "$T/downloads/Mixed Pack/Show S02E01.mkv"
 chmod a-w "$T/tv"
 run_sorter 0
-touch -t 202001010000 "$T/movies/Some Movie 2019.mkv"   # stamp the copy from the first run
+touch -t 202001010000 "$T/movies/Some Movie (2019)/Some Movie 2019.mkv"   # stamp the copy from the first run
 chmod u+w "$T/tv"
 run_sorter 0
 check "movie from the first run left untouched" \
-  test "$(stat -f %m "$T/movies/Some Movie 2019.mkv")" = "$(touch -t 202001010000 "$T/ref" && stat -f %m "$T/ref")"
+  test "$(stat -f %m "$T/movies/Some Movie (2019)/Some Movie 2019.mkv")" = "$(touch -t 202001010000 "$T/ref" && stat -f %m "$T/ref")"
 check "missing episode copied" test -e "$T/tv/Show/Season 02/Show S02E01.mkv"
 check "folder marked" test -e "$T/downloads/.Mixed Pack"
 teardown
@@ -142,10 +142,10 @@ teardown
 echo "a same-named file of a different size on the NAS is replaced"
 setup
 make_video "$T/downloads/Some Movie 2019.mkv"
-echo "truncated" > "$T/movies/Some Movie 2019.mkv"
+mkdir -p "$T/movies/Some Movie (2019)"; echo "truncated" > "$T/movies/Some Movie (2019)/Some Movie 2019.mkv"
 run_sorter 0
 check "NAS copy now matches the download" \
-  test "$(stat -f %z "$T/movies/Some Movie 2019.mkv")" = "$(stat -f %z "$T/downloads/Some Movie 2019.mkv")"
+  test "$(stat -f %z "$T/movies/Some Movie (2019)/Some Movie 2019.mkv")" = "$(stat -f %z "$T/downloads/Some Movie 2019.mkv")"
 teardown
 
 echo "TV episodes still sort into Show/Season folders"
@@ -159,7 +159,7 @@ echo "Plex is not refreshed right after a copy, only on a later run once the del
 setup
 make_video "$T/downloads/New Film 2026.mkv"
 run_sorter 0 300
-check "copied" test -e "$T/movies/New Film 2026.mkv"
+check "copied" test -e "$T/movies/New Film (2026)/New Film 2026.mkv"
 check "no Plex refresh within the delay" test "$(refreshes 1)" = 0
 run_sorter 0 300
 check "still no refresh on the next run inside the delay" test "$(refreshes 1)" = 0
@@ -223,9 +223,46 @@ teardown
 echo "nothing copied means no Plex refresh"
 setup
 make_video "$T/downloads/Some Movie 2019.mkv"
-cp "$T/downloads/Some Movie 2019.mkv" "$T/movies/"   # already on the NAS at the same size
+mkdir -p "$T/movies/Some Movie (2019)"; cp "$T/downloads/Some Movie 2019.mkv" "$T/movies/Some Movie (2019)/"   # already on the NAS at the same size
 run_sorter 0 0
 check "no refresh" test "$(refreshes 1)" = 0
+teardown
+
+echo "each movie is copied into its own Title (Year) folder"
+setup
+make_video "$T/downloads/Blade.Runner.2049.2017.1080p.BluRay.x265-LAMA.mkv"
+make_video "$T/downloads/The Odyssey (2026) 1080p BRRip AAC ESub  x265.mkv"
+make_video "$T/downloads/Napoleon 2023 {edition-Director's Cut} 1080p WEBRip DDP Atmos 5 1 10bit H 265-iVy.mkv"
+make_video "$T/downloads/2001.A.Space.Odyssey.1968.720p.mkv"
+make_video "$T/downloads/Fantastic Fungi.mp4"
+run_sorter 0 300
+check "a year in the title is kept in the title" test -e "$T/movies/Blade Runner 2049 (2017)/Blade.Runner.2049.2017.1080p.BluRay.x265-LAMA.mkv"
+check "a year already in parentheses" test -e "$T/movies/The Odyssey (2026)/The Odyssey (2026) 1080p BRRip AAC ESub  x265.mkv"
+check "tags after the year are dropped" test -d "$T/movies/Napoleon (2023)"
+check "a title that starts with a number" test -d "$T/movies/2001 A Space Odyssey (1968)"
+check "no year: the file's name" test -e "$T/movies/Fantastic Fungi/Fantastic Fungi.mp4"
+check "nothing loose at the top level" test -z "$(find "$T/movies" -maxdepth 1 -type f)"
+teardown
+
+echo "an existing folder for the movie is reused, whatever its case"
+setup
+mkdir -p "$T/movies/Shrek the Third (2007)"
+make_video "$T/downloads/Shrek The Third 2007 BluRay 10Bit 1080p.mkv"
+run_sorter 0 300
+check "copied into the existing folder" test -e "$T/movies/Shrek the Third (2007)/Shrek The Third 2007 BluRay 10Bit 1080p.mkv"
+check "no second folder" test "$(ls "$T/movies" | wc -l | tr -d ' ')" = 1
+teardown
+
+echo "Plex is not refreshed while the top-level New Movies listing repeats names"
+setup
+make_video "$T/downloads/New Film 2026.mkv"
+run_sorter 0 300
+echo "$T/movies" > "$T/looping"     # the movie's own folder lists fine; the top level loops
+run_sorter 0 0
+check "no refresh while the top level is bad" test "$(refreshes 1)" = 0
+: > "$T/looping"
+run_sorter 0 0
+check "refreshed once it is healthy" test "$(refreshes 1)" = 1
 teardown
 
 echo

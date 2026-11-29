@@ -51,21 +51,75 @@ refresh_plex() {
 # NFD -> NFC, so names from the SMB listing compare equal to local names
 nfc() { iconv -f UTF-8-MAC -t UTF-8 2>/dev/null; }
 
-# True when the folder's listing has no repeated names and includes the file.
-# (A file hidden by the SMB fault still opens by path, so only a listing shows it.)
-listed_cleanly() {
-  local file="$1" dir listing
-  dir=$(dirname "$file")
+# True when the folder lists with no repeated names and includes the name
+# (case-insensitive, as the SMB share is). A file hidden by the SMB fault still
+# opens by path, so only a listing shows it.
+dir_lists() {
+  local dir="$1" name="$2" listing
   listing=$(ls -f "$dir" 2>/dev/null | nfc) || return 1
   [ -n "$listing" ] || return 1
   if [ -n "$(printf '%s\n' "$listing" | sort | uniq -d)" ]; then
     log "Plex: ${dir} lists repeated names (SMB fault); refresh held back"
     return 1
   fi
-  if ! printf '%s\n' "$listing" | grep -qxF "$(basename "$file" | nfc)"; then
-    log "Plex: $(basename "$file") not in the ${dir} listing yet; refresh held back"
+  if ! printf '%s\n' "$listing" | grep -qixF "$(printf '%s' "$name" | nfc)"; then
+    log "Plex: ${name} not in the ${dir} listing yet; refresh held back"
     return 1
   fi
+}
+
+# The copied file's folder lists it cleanly, and so does the library's top
+# folder (New Movies / TV Shows), which is the big one the fault has hit.
+listed_cleanly() {
+  local file="$1" root="" rel
+  dir_lists "$(dirname "$file")" "$(basename "$file")" || return 1
+  case "$file" in
+    "$MOVIE_DESTINATION"/*) root="$MOVIE_DESTINATION" ;;
+    "$TV_DESTINATION"/*) root="$TV_DESTINATION" ;;
+  esac
+  [ -n "$root" ] || return 0
+  rel="${file#"$root"/}"
+  [ "$rel" != "${rel%%/*}" ] || return 0   # file sits directly in the top folder: checked above
+  dir_lists "$root" "${rel%%/*}"
+}
+
+# "Blade.Runner.2049.2017.1080p.BluRay.mkv" -> "Blade Runner 2049 (2017)".
+# The title runs up to the last year before the first release tag; with no
+# year it is the name up to the first tag. Each movie gets its own folder so
+# New Movies stays under 500 entries, the size the SMB listing fault needs.
+movie_folder_name() {
+  local stem="${1%.*}" w bare i year_at=-1 title=""
+  local -a words kept=()
+  read -ra words <<< "$(printf '%s' "$stem" | tr '._' '  ')"
+  shopt -s nocasematch
+  for w in "${words[@]}"; do
+    if [[ "$w" =~ ^[\[\(\{]?(2160p|1080p|720p|576p|480p|4k|uhd|hdr|bluray|blu-ray|brrip|bdrip|web-?dl|webrip|web|hdtv|dvdrip|hdrip|dvdscr|x264|x265|h264|h265|hevc|xvid|10bit|8bit|remux|proper|repack)([^[:alnum:]].*)?$ ]]; then
+      break
+    fi
+    kept+=("$w")
+  done
+  shopt -u nocasematch
+  [ "${#kept[@]}" -gt 0 ] || kept=("${words[@]}")
+  for i in "${!kept[@]}"; do
+    bare="${kept[$i]//[\[\]\(\)]/}"
+    [ "$i" -gt 0 ] && [[ "$bare" =~ ^(19|20)[0-9]{2}$ ]] && year_at=$i
+  done
+  if [ "$year_at" -gt 0 ]; then
+    title="${kept[*]:0:$year_at}"
+    bare="${kept[$year_at]//[\[\]\(\)]/}"
+    title="$(printf '%s' "$title" | sed -E 's/[[:space:]-]+$//') (${bare})"
+  else
+    title="$(printf '%s' "${kept[*]}" | sed -E 's/[[:space:]-]+$//')"
+  fi
+  printf '%s' "$title" | tr '/:\\*?"<>|' '---------' | sed -E 's/^[[:space:].]+//; s/[[:space:].]+$//'
+}
+
+# The movie's folder in New Movies, reusing an existing one whatever its case
+find_or_create_movie_folder() {
+  local name="$1" existing
+  existing=$(ls -f "$MOVIE_DESTINATION" 2>/dev/null | nfc | grep -ixF "$(printf '%s' "$name" | nfc)" | head -1)
+  [ -n "$existing" ] && name="$existing"
+  mkdir -p "${MOVIE_DESTINATION}/${name}" && echo "${MOVIE_DESTINATION}/${name}"
 }
 
 # Remember a copied file; its library gets refreshed on a later run
@@ -199,7 +253,7 @@ for entry in "${ORIGIN_DIR}"/*; do
     else
       log "┌─ COPYING ───────────────────────────────────────────────────"
       log "│  FROM: ${video_file#${ORIGIN_DIR}/}"
-      destination="${MOVIE_DESTINATION}"
+      destination=$(find_or_create_movie_folder "$(movie_folder_name "$filename")")
     fi
 
     log "│    TO: ${destination}/"
@@ -210,11 +264,10 @@ for entry in "${ORIGIN_DIR}"/*; do
     elif [ -n "$destination" ] && [ -d "$destination" ] && cp "$video_file" "${destination}/"; then
       log "└─ copied"
       osascript -e "display notification \"Copied ${filename}\" with title \"Video Sorter\"" 2>/dev/null &
-      if [ "$destination" = "$MOVIE_DESTINATION" ]; then
-        queue_refresh "$PLEX_MOVIE_SECTION" "$target"
-      else
-        queue_refresh "$PLEX_TV_SECTION" "$target"
-      fi
+      case "$destination" in
+        "$MOVIE_DESTINATION"/*) queue_refresh "$PLEX_MOVIE_SECTION" "$target" ;;
+        *) queue_refresh "$PLEX_TV_SECTION" "$target" ;;
+      esac
     else
       log "└─ ERROR: copy failed for ${filename}"
       all_copied=0
