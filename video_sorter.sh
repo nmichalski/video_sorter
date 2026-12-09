@@ -27,6 +27,17 @@ MIN_SIZE_BYTES=$((10 * 1024 * 1024))  # 10MB — skip tiny clips (short cartoons
 CONFIG_FILE="${VIDEO_SORTER_CONFIG:-$(cd "$(dirname "$0")" && pwd)/config.local.sh}"
 [ -f "$CONFIG_FILE" ] && source "$CONFIG_FILE"
 
+# Libraries whose pending refreshes this script drains, as "section id|name|top folder".
+# Other jobs may append paths to ${STATE_DIR}/refresh_pending_<section id> (one host
+# path per line; ~/Code/arr-stack/bin/arr-import-watch does); this script is the only
+# thing that ever refreshes Plex for them. More libraries can be added in
+# config.local.sh:  EXTRA_REFRESH_SECTIONS=("17|audiobooks|/Volumes/Media/Audiobooks")
+REFRESH_SECTIONS=(
+  "${PLEX_MOVIE_SECTION}|movies_unwatched|${MOVIE_DESTINATION}"
+  "${PLEX_TV_SECTION}|tv_shows|${TV_DESTINATION}"
+  "${EXTRA_REFRESH_SECTIONS[@]}"
+)
+
 # --- Helpers ---
 
 log() {
@@ -72,12 +83,13 @@ dir_lists() {
 # The copied file's folder lists it cleanly, and so does the library's top
 # folder (New Movies / TV Shows), which is the big one the fault has hit.
 listed_cleanly() {
-  local file="$1" root="" rel
+  local file="$1" root="" rel entry top
   dir_lists "$(dirname "$file")" "$(basename "$file")" || return 1
-  case "$file" in
-    "$MOVIE_DESTINATION"/*) root="$MOVIE_DESTINATION" ;;
-    "$TV_DESTINATION"/*) root="$TV_DESTINATION" ;;
-  esac
+  for entry in "${REFRESH_SECTIONS[@]}"; do
+    top="${entry##*|}"
+    [ -n "$top" ] || continue
+    case "$file" in "$top"/*) root="$top"; break ;; esac
+  done
   [ -n "$root" ] || return 0
   rel="${file#"$root"/}"
   [ "$rel" != "${rel%%/*}" ] || return 0   # file sits directly in the top folder: checked above
@@ -130,19 +142,48 @@ queue_refresh() {
   echo "$file" >> "${STATE_DIR}/refresh_pending_${section_id}"
 }
 
+# Put drained entries back in the pending file. A hard link keeps the file's age and
+# cannot overwrite a pending file another job has just created; if one exists, the
+# entries are appended to it (which restarts the delay: something was just copied).
+put_back_pending() {
+  local pending="$1" draining="$2"
+  if ln "$draining" "$pending" 2>/dev/null || cat "$draining" >> "$pending"; then
+    rm -f "$draining"
+  fi
+}
+
 # Refresh a library once its last copy is REFRESH_DELAY old and every file
 # copied into it lists cleanly; otherwise leave it pending for the next run.
+#
+# Other jobs append to the pending file at any moment, so it is never read and
+# removed in place: it is renamed first (one atomic step), and a line appended
+# after that lands in a new pending file with its own age. A new pending file
+# appearing while the old entries are being checked means a copy has just been
+# reported, so the refresh waits: refreshing right after a copy is what made Plex
+# drop movies (see REFRESH_DELAY above).
 run_pending_refresh() {
   local section_id="$1" library_name="$2"
-  local pending="${STATE_DIR}/refresh_pending_${section_id}" age file
+  local pending="${STATE_DIR}/refresh_pending_${section_id}"
+  local draining="${STATE_DIR}/refresh_draining_${section_id}" age file ok=1
+  # Left behind by a run that was killed mid-way: put it back first.
+  [ -f "$draining" ] && put_back_pending "$pending" "$draining"
   [ -f "$pending" ] || return 0
   age=$(( $(date +%s) - $(stat -f %m "$pending") ))
   [ "$age" -lt "$REFRESH_DELAY" ] && return 0
+  mv "$pending" "$draining" || return 0
   while IFS= read -r file; do
     [ -n "$file" ] || continue
-    listed_cleanly "$file" || return 0
-  done < <(sort -u "$pending")
-  refresh_plex "$section_id" "$library_name" && rm -f "$pending"
+    listed_cleanly "$file" || { ok=0; break; }
+  done < <(sort -u "$draining")
+  if [ "$ok" -eq 1 ] && [ -e "$pending" ]; then
+    log "Plex: another copy into ${library_name} was reported just now; refresh held back"
+    ok=0
+  fi
+  if [ "$ok" -eq 1 ] && refresh_plex "$section_id" "$library_name"; then
+    rm -f "$draining"
+  else
+    put_back_pending "$pending" "$draining"
+  fi
 }
 
 # Seconds since anything in the entry (itself, files, subfolders) last changed
@@ -285,7 +326,10 @@ for entry in "${ORIGIN_DIR}"/*; do
   fi
 done
 
-run_pending_refresh "$PLEX_MOVIE_SECTION" "movies_unwatched"
-run_pending_refresh "$PLEX_TV_SECTION" "tv_shows"
+for entry in "${REFRESH_SECTIONS[@]}"; do
+  [ -n "$entry" ] || continue
+  IFS='|' read -r section_id library_name _ <<< "$entry"
+  run_pending_refresh "$section_id" "$library_name"
+done
 
 log "QUITTING: done"

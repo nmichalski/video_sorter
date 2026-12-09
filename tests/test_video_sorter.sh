@@ -10,7 +10,7 @@ FAIL=0
 setup() {
   T=$(mktemp -d)
   mkdir -p "$T/downloads" "$T/tv" "$T/movies" "$T/bin" "$T/state"
-  : > "$T/plex_calls"; : > "$T/looping"; : > "$T/plex_down"; : > "$T/curl_args"; : > "$T/curl_stdin"
+  : > "$T/plex_calls"; : > "$T/looping"; : > "$T/late_copy"; : > "$T/plex_down"; : > "$T/curl_args"; : > "$T/curl_stdin"
   # Stub out macOS banners
   printf '#!/bin/sh\nexit 0\n' > "$T/bin/osascript"
   # Plex: record each refresh URL and every argument; save stdin when given
@@ -31,6 +31,11 @@ EOF
   # names repeated over and over, the rest missing. Everything else is real ls.
   cat > "$T/bin/ls" <<EOF
 #!/bin/sh
+# While $T/late_copy holds a path, a listing check makes "another job" report that
+# copy (one append to the pending file), once.
+if [ "\$1" = "-f" ] && [ -s "$T/late_copy" ]; then
+  cat "$T/late_copy" >> "$T/state/refresh_pending_1"; : > "$T/late_copy"
+fi
 if [ "\$1" = "-f" ] && grep -qxF "\$2" "$T/looping"; then
   for r in 1 2 3; do echo .; echo ..; echo "Some Old Movie.mkv"; done
   exit 0
@@ -279,6 +284,84 @@ check "no refresh while the top level is bad" test "$(refreshes 1)" = 0
 : > "$T/looping"
 run_sorter 0 0
 check "refreshed once it is healthy" test "$(refreshes 1)" = 1
+teardown
+
+echo "a path queued by another job is refreshed like a copy of our own"
+setup
+mkdir -p "$T/movies/Queued Film (2026)"; make_video "$T/movies/Queued Film (2026)/Queued.Film.2026.mkv"
+echo "$T/movies/Queued Film (2026)/Queued.Film.2026.mkv" > "$T/state/refresh_pending_1"
+run_sorter 0 300
+check "not refreshed inside the delay" test "$(refreshes 1)" = 0
+run_sorter 0 0
+check "refreshed once the delay has passed" test "$(refreshes 1)" = 1
+check "queue emptied" test ! -e "$T/state/refresh_pending_1" -a ! -e "$T/state/refresh_draining_1"
+teardown
+
+echo "a copy reported while the queue is being checked holds the refresh back and is not lost"
+setup
+mkdir -p "$T/movies/First Film (2026)" "$T/movies/Late Film (2026)"
+make_video "$T/movies/First Film (2026)/First.Film.2026.mkv"; make_video "$T/movies/Late Film (2026)/Late.Film.2026.mkv"
+echo "$T/movies/First Film (2026)/First.Film.2026.mkv" > "$T/state/refresh_pending_1"
+echo "$T/movies/Late Film (2026)/Late.Film.2026.mkv" > "$T/late_copy"
+run_sorter 0 0
+check "no refresh on the run the late copy arrived in" test "$(refreshes 1)" = 0
+check "both paths are still queued" test "$(sort -u "$T/state/refresh_pending_1" | wc -l | tr -d ' ')" = 2
+check "nothing left in the draining file" test ! -e "$T/state/refresh_draining_1"
+run_sorter 0 300
+check "the late copy restarts the delay" test "$(refreshes 1)" = 0
+run_sorter 0 0
+check "refreshed once on a later run" test "$(refreshes 1)" = 1
+check "queue emptied afterwards" test ! -e "$T/state/refresh_pending_1" -a ! -e "$T/state/refresh_draining_1"
+teardown
+
+echo "a queue left half-drained by a killed run is recovered"
+setup
+mkdir -p "$T/movies/Crash Film (2026)"; make_video "$T/movies/Crash Film (2026)/Crash.Film.2026.mkv"
+echo "$T/movies/Crash Film (2026)/Crash.Film.2026.mkv" > "$T/state/refresh_draining_1"
+run_sorter 0 0
+check "refreshed from the recovered queue" test "$(refreshes 1)" = 1
+check "nothing left behind" test ! -e "$T/state/refresh_pending_1" -a ! -e "$T/state/refresh_draining_1"
+teardown
+
+echo "a recovered queue is merged with newer entries, not written over them"
+setup
+mkdir -p "$T/movies/Old Film (2026)" "$T/movies/New Film (2026)"
+make_video "$T/movies/Old Film (2026)/Old.Film.2026.mkv"; make_video "$T/movies/New Film (2026)/New.Film.2026.mkv"
+echo "$T/movies/Old Film (2026)/Old.Film.2026.mkv" > "$T/state/refresh_draining_1"
+echo "$T/movies/New Film (2026)/New.Film.2026.mkv" > "$T/state/refresh_pending_1"
+run_sorter 0 300
+check "both paths queued, none refreshed yet" test "$(sort -u "$T/state/refresh_pending_1" | wc -l | tr -d ' ')" = 2 -a "$(refreshes 1)" = 0
+teardown
+
+echo "a bad listing or a failed refresh keeps the queue and its age"
+setup
+mkdir -p "$T/movies/Held Film (2026)"; make_video "$T/movies/Held Film (2026)/Held.Film.2026.mkv"
+echo "$T/movies/Held Film (2026)/Held.Film.2026.mkv" > "$T/state/refresh_pending_1"
+touch -t 202601010000 "$T/state/refresh_pending_1" "$T/age_ref"
+echo "$T/movies" > "$T/looping"
+run_sorter 0 60
+check "held back while the listing is bad" test "$(refreshes 1)" = 0 -a -s "$T/state/refresh_pending_1" -a ! -e "$T/state/refresh_draining_1"
+check "queue keeps its age (retried every run, not every delay)" test "$(stat -f %m "$T/state/refresh_pending_1")" = "$(stat -f %m "$T/age_ref")"
+: > "$T/looping"; echo down > "$T/plex_down"
+run_sorter 0 60
+check "refresh tried and failed: still queued" test "$(refreshes 1)" = 1 -a -s "$T/state/refresh_pending_1" -a ! -e "$T/state/refresh_draining_1"
+: > "$T/plex_down"
+run_sorter 0 60
+check "refreshed on the next run" test "$(refreshes 1)" = 2 -a ! -e "$T/state/refresh_pending_1"
+teardown
+
+echo "an extra library from the config is drained too, with its own top folder checked"
+setup
+mkdir -p "$T/audio/Some Author/Some Book"; make_video "$T/audio/Some Author/Some Book/book.mkv"
+echo "EXTRA_REFRESH_SECTIONS=(\"17|audiobooks|$T/audio\")" >> "$T/config.sh"
+echo "$T/audio/Some Author/Some Book/book.mkv" > "$T/state/refresh_pending_17"
+echo "$T/audio" > "$T/looping"
+run_sorter 0 0
+check "held back while the extra library's top folder lists badly" test "$(refreshes 17)" = 0
+: > "$T/looping"
+run_sorter 0 0
+check "extra library refreshed" test "$(refreshes 17)" = 1
+check "movies and TV not refreshed" test "$(refreshes 1)" = 0 -a "$(refreshes 3)" = 0
 teardown
 
 echo

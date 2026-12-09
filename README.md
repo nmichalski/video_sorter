@@ -50,6 +50,13 @@ tests/test_video_sorter.sh   # runs the real script against throwaway temp folde
   fired one second after a copy into `New Movies`. Plex's scan then got a looping SMB listing (the
   first 500 names repeated 16 times) and dropped the movies it couldn't see, because Plex's
   "empty trash automatically" is on. See `automount_nas_shares`' `nas-listing-watch`.
+- Other jobs can use the same queue: append one host path per line to
+  `refresh_pending_<section>` (`~/Code/arr-stack/bin/arr-import-watch` does this for what
+  Radarr and Sonarr import). This script stays the only thing that refreshes Plex. The queue
+  file is renamed before it is read, so a line appended at that moment is never lost; if one
+  arrives while the queue is being checked, the refresh waits (a copy has just finished) and
+  everything stays queued. More libraries can be drained by listing them in `config.local.sh`:
+  `EXTRA_REFRESH_SECTIONS=("17|audiobooks|/Volumes/Media/Audiobooks")` (section id, name, top folder).
 - Each movie is copied into its own `Title (Year)` folder in New Movies (title = the name up to the
   last year before the first release tag, e.g. `Blade Runner 2049 (2017)`; an existing folder is reused
   whatever its case). That keeps New Movies under 500 entries, the size the macOS SMB listing fault has
