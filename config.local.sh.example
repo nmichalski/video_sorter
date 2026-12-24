@@ -1,3 +1,8 @@
 # Copy to config.local.sh and fill in. config.local.sh is gitignored.
 # Token: see https://support.plex.tv/articles/204059436
 PLEX_TOKEN="your-plex-token-here"
+
+# Optional: more Plex libraries whose queued refreshes video_sorter drains
+# ("section id|name|top folder"). Other jobs append paths to
+# ~/.local/state/video_sorter/refresh_pending_<section id>.
+# EXTRA_REFRESH_SECTIONS=("17|audiobooks|/Volumes/Media/Audiobooks")
