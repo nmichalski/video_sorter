@@ -1,41 +1,35 @@
 #!/bin/bash
-# Behavior tests for video_sorter.sh. Run: tests/test_video_sorter.sh
+# Behavior tests for video_sorter.sh and plex_refresh. Run: tests/test_video_sorter.sh
 # Each test builds a throwaway completed_downloads + destination tree, runs the
-# real script against it, and checks what ended up on disk.
+# real scripts against it, and checks what ended up on disk.
+#
+# Plex here is a stub (tests/stub_plex_curl, installed as "curl" on the PATH): these
+# are fixture tests. They say nothing about how the real Plex behaves or how long a
+# real import takes; `plex_refresh --check` against the live Plex is for that.
+# The real queue in ~/.local/state/video_sorter and the real Plex are never touched:
+# every run gets STATE_DIR, VIDEO_SORTER_CONFIG and the stub.
 
-SCRIPT="$(cd "$(dirname "$0")/.." && pwd)/video_sorter.sh"
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+SCRIPT="$ROOT/video_sorter.sh"
+REFRESH="$ROOT/plex_refresh"
 PASS=0
 FAIL=0
+TAB=$'\t'
 
 setup() {
   T=$(mktemp -d)
-  mkdir -p "$T/downloads" "$T/tv" "$T/movies" "$T/bin" "$T/state"
-  : > "$T/plex_calls"; : > "$T/looping"; : > "$T/late_copy"; : > "$T/plex_down"; : > "$T/curl_args"; : > "$T/curl_stdin"
+  T=$(cd "$T" && pwd -P)
+  mkdir -p "$T/downloads" "$T/tv" "$T/movies" "$T/audio" "$T/bin" "$T/state" "$T/plexlog"
+  for f in plex_calls looping late_copy plex_down curl_args curl_stdin scanning indexed refresh_requests \
+           full_scans lookup_types hang slow count_drift log_mode run.log; do : > "$T/$f"; done
+  echo yes > "$T/auto_index"      # a scan request indexes what is in the folder
   # Stub out macOS banners
   printf '#!/bin/sh\nexit 0\n' > "$T/bin/osascript"
-  # Plex: record each refresh URL and every argument; save stdin when given
-  # "-K -" (config on stdin); fail while $T/plex_down is non-empty
-  cat > "$T/bin/curl" <<EOF
-#!/bin/sh
-prev=
-for a in "\$@"; do
-  echo "\$a" >> "$T/curl_args"
-  case "\$a" in http*) echo "\$a" >> "$T/plex_calls";; esac
-  [ "\$prev" = "-K" ] && [ "\$a" = "-" ] && cat >> "$T/curl_stdin"
-  prev="\$a"
-done
-[ -s "$T/plex_down" ] && exit 7
-exit 0
-EOF
+  cp "$ROOT/tests/stub_plex_curl" "$T/bin/curl"
   # ls -f of a folder named in $T/looping returns the SMB fault: the first
   # names repeated over and over, the rest missing. Everything else is real ls.
   cat > "$T/bin/ls" <<EOF
 #!/bin/sh
-# While $T/late_copy holds a path, a listing check makes "another job" report that
-# copy (one append to the pending file), once.
-if [ "\$1" = "-f" ] && [ -s "$T/late_copy" ]; then
-  cat "$T/late_copy" >> "$T/state/refresh_pending_1"; : > "$T/late_copy"
-fi
 if [ "\$1" = "-f" ] && grep -qxF "\$2" "$T/looping"; then
   for r in 1 2 3; do echo .; echo ..; echo "Some Old Movie.mkv"; done
   exit 0
@@ -44,6 +38,7 @@ exec /bin/ls "\$@"
 EOF
   chmod +x "$T/bin/"*
   echo 'PLEX_TOKEN="test-token"' > "$T/config.sh"
+  NOW=1000000
 }
 
 teardown() {
@@ -57,17 +52,52 @@ make_video() {
   dd if=/dev/zero of="$1" bs=1 count=0 seek=11534336 2>/dev/null
 }
 
+# The tests' clock. Nothing waits: a later run is just given a later time.
+later() { NOW=$((NOW + $1)); }
+
 run_sorter() {
-  # $1 = settle window in seconds, $2 = Plex refresh delay in seconds (default 0)
+  # $1 = settle window for downloads in seconds
   PATH="$T/bin:$PATH" \
   ORIGIN_DIR="$T/downloads" TV_DESTINATION="$T/tv" MOVIE_DESTINATION="$T/movies" \
   PIDFILE="$T/sorter.pid" VIDEO_SORTER_CONFIG="$T/config.sh" SETTLE_SECONDS="$1" \
-  REFRESH_DELAY="${2:-0}" STATE_DIR="$T/state" \
+  REFRESH_SETTLE="${SETTLE:-180}" STATE_DIR="$T/state" PLEX_REFRESH_NOW="$NOW" PLEX_REFRESH_FIXTURE=1 \
     "$SCRIPT" >> "$T/run.log" 2>&1
+  status=$?
 }
 
-refreshes() {  # number of refresh calls for a section
-  grep -c "/library/sections/$1/refresh" "$T/plex_calls" | tr -d ' '
+run_refresh() {  # one plex_refresh call at the tests' clock; arguments are passed on
+  PATH="$T/bin:$PATH" \
+  TV_DESTINATION="$T/tv" MOVIE_DESTINATION="$T/movies" VIDEO_SORTER_CONFIG="$T/config.sh" \
+  REFRESH_SETTLE="${SETTLE:-180}" STATE_DIR="$T/state" PLEX_REFRESH_NOW="$NOW" PLEX_REFRESH_FIXTURE=1 \
+  PLEX_LOG_DIR="$T/plexlog" PLEX_REFRESH_CHECK_WAIT=0 PLEX_REFRESH_CHECK_MIN_AGE="${MIN_AGE:-0}" \
+  PLEX_REFRESH_BUDGET="${BUDGET:-12}" \
+    "$REFRESH" "$@" >> "$T/run.log" 2>&1
+  status=$?
+}
+
+queue() {  # queue <section> <path>: what another job (or the sorter) appends
+  echo "$2" >> "$T/state/refresh_pending_$1"
+}
+
+# A file queued and seen once, then seen again after the settle time: ready.
+queue_ready() {  # queue_ready <section> <path>
+  make_video "$2"; queue "$1" "$2"
+  run_refresh; later 181
+}
+
+requests() {  # scan requests for a section; with $2, only those for that folder
+  if [ -n "$2" ]; then grep -cxF "$1$TAB$2" "$T/refresh_requests"; else grep -c "^$1$TAB" "$T/refresh_requests"; fi | tr -d ' '
+}
+events() {  # events <name> [path]: how many lines of that event (for that path)
+  [ -f "$T/state/refresh_events.tsv" ] || { echo 0; return; }
+  awk -F'\t' -v e="$1" -v p="$2" '$2 == e && (p == "" || $4 == p)' "$T/state/refresh_events.tsv" | wc -l | tr -d ' '
+}
+in_state() {  # how many files plex_refresh is still holding
+  [ -f "$T/state/refresh_state.json" ] || { echo 0; return; }
+  /usr/bin/ruby -rjson -e 'puts JSON.parse(File.read(ARGV[0]))["entries"].length' "$T/state/refresh_state.json" 2>/dev/null || echo unreadable
+}
+no_whole_scan() {  # no refresh without path= was ever sent
+  test ! -s "$T/full_scans" && ! grep -qE '/library/sections/[0-9]+/refresh($|\?($|[^p]))' "$T/plex_calls"
 }
 
 check() {
@@ -167,88 +197,6 @@ run_sorter 0
 check "episode in The Show/Season 03" test -e "$T/tv/The Show/Season 03/The Show S03E07 1080p.mkv"
 teardown
 
-echo "Plex is not refreshed right after a copy, only on a later run once the delay has passed"
-setup
-make_video "$T/downloads/New Film 2026.mkv"
-run_sorter 0 300
-check "copied" test -e "$T/movies/New Film (2026)/New Film 2026.mkv"
-check "no Plex refresh within the delay" test "$(refreshes 1)" = 0
-run_sorter 0 300
-check "still no refresh on the next run inside the delay" test "$(refreshes 1)" = 0
-run_sorter 0 0
-check "movie library refreshed once the delay has passed" test "$(refreshes 1)" = 1
-run_sorter 0 0
-check "refreshed only once per copy" test "$(refreshes 1)" = 1
-teardown
-
-echo "Plex is not refreshed while the destination folder's listing repeats names"
-setup
-make_video "$T/downloads/New Film 2026.mkv"
-echo "$T/movies" > "$T/looping"
-run_sorter 0 0
-run_sorter 0 0
-check "no refresh while the listing is bad" test "$(refreshes 1)" = 0
-: > "$T/looping"
-run_sorter 0 0
-check "refreshed once the listing is healthy again" test "$(refreshes 1)" = 1
-teardown
-
-echo "Plex is not refreshed while the copied file is missing from the folder listing"
-setup
-make_video "$T/downloads/New Film 2026.mkv"
-run_sorter 0 300                       # copy now, refresh later
-# the listing loses the new file (it is still there on disk)
-cat > "$T/bin/ls" <<EOF
-#!/bin/sh
-[ "\$1" = "-f" ] && { /bin/ls -f "\$2" | grep -v "New Film 2026.mkv"; exit 0; }
-exec /bin/ls "\$@"
-EOF
-chmod +x "$T/bin/ls"
-run_sorter 0 0
-check "no refresh while the new file is not listed" test "$(refreshes 1)" = 0
-rm "$T/bin/ls"
-run_sorter 0 0
-check "refreshed once the new file shows up" test "$(refreshes 1)" = 1
-teardown
-
-echo "a failed Plex refresh is retried on the next run"
-setup
-make_video "$T/downloads/New Film 2026.mkv"
-echo down > "$T/plex_down"
-run_sorter 0 0
-check "refresh attempted" test "$(refreshes 1)" = 1
-: > "$T/plex_down"
-run_sorter 0 0
-check "refresh retried after the failure" test "$(refreshes 1)" = 2
-run_sorter 0 0
-check "not retried again after it succeeded" test "$(refreshes 1)" = 2
-teardown
-
-echo "the Plex token is not on curl's command line, where any process could read it"
-setup
-make_video "$T/downloads/New Film 2026.mkv"
-run_sorter 0 0
-check "movie library refreshed" test "$(refreshes 1)" = 1
-check "token not in any curl argument" bash -c '! grep -qF test-token "$1"' _ "$T/curl_args"
-check "token sent to curl on stdin" grep -qF test-token "$T/curl_stdin"
-teardown
-
-echo "a TV episode refreshes only the TV library"
-setup
-make_video "$T/downloads/The Show S03E07 1080p.mkv"
-run_sorter 0 0
-check "TV library refreshed" test "$(refreshes 3)" = 1
-check "movie library not refreshed" test "$(refreshes 1)" = 0
-teardown
-
-echo "nothing copied means no Plex refresh"
-setup
-make_video "$T/downloads/Some Movie 2019.mkv"
-mkdir -p "$T/movies/Some Movie (2019)"; cp "$T/downloads/Some Movie 2019.mkv" "$T/movies/Some Movie (2019)/"   # already on the NAS at the same size
-run_sorter 0 0
-check "no refresh" test "$(refreshes 1)" = 0
-teardown
-
 echo "each movie is copied into its own Title (Year) folder"
 setup
 make_video "$T/downloads/Blade.Runner.2049.2017.1080p.BluRay.x265-LAMA.mkv"
@@ -256,7 +204,7 @@ make_video "$T/downloads/The Odyssey (2026) 1080p BRRip AAC ESub  x265.mkv"
 make_video "$T/downloads/Napoleon 2023 {edition-Director's Cut} 1080p WEBRip DDP Atmos 5 1 10bit H 265-iVy.mkv"
 make_video "$T/downloads/2001.A.Space.Odyssey.1968.720p.mkv"
 make_video "$T/downloads/Fantastic Fungi.mp4"
-run_sorter 0 300
+run_sorter 0
 check "a year in the title is kept in the title" test -e "$T/movies/Blade Runner 2049 (2017)/Blade.Runner.2049.2017.1080p.BluRay.x265-LAMA.mkv"
 check "a year already in parentheses" test -e "$T/movies/The Odyssey (2026)/The Odyssey (2026) 1080p BRRip AAC ESub  x265.mkv"
 check "tags after the year are dropped" test -d "$T/movies/Napoleon (2023)"
@@ -269,99 +217,448 @@ echo "an existing folder for the movie is reused, whatever its case"
 setup
 mkdir -p "$T/movies/Shrek the Third (2007)"
 make_video "$T/downloads/Shrek The Third 2007 BluRay 10Bit 1080p.mkv"
-run_sorter 0 300
+run_sorter 0
 check "copied into the existing folder" test -e "$T/movies/Shrek the Third (2007)/Shrek The Third 2007 BluRay 10Bit 1080p.mkv"
 check "no second folder" test "$(ls "$T/movies" | wc -l | tr -d ' ')" = 1
 teardown
 
-echo "Plex is not refreshed while the top-level New Movies listing repeats names"
+# --- plex_refresh, against the stub Plex ---
+
+echo "a copied movie: Plex is asked for its folder only, once the file has settled, then read back"
 setup
 make_video "$T/downloads/New Film 2026.mkv"
-run_sorter 0 300
-echo "$T/movies" > "$T/looping"     # the movie's own folder lists fine; the top level loops
-run_sorter 0 0
-check "no refresh while the top level is bad" test "$(refreshes 1)" = 0
+FILM="$T/movies/New Film (2026)/New Film 2026.mkv"
+run_sorter 0
+check "copied" test -e "$FILM"
+check "nothing asked of Plex right after the copy" test "$(requests 1)" = 0 -a ! -s "$T/plex_calls"
+later 100; run_sorter 0
+check "nothing asked inside the settle time" test "$(requests 1)" = 0 -a "$(events listed)" = 0
+later 81; run_sorter 0
+check "after the settle time: listed, and one request for the movie's own folder" \
+  test "$(events listed "$FILM")" = 1 -a "$(requests 1 "$T/movies/New Film (2026)")" = 1 -a "$(requests 1)" = 1
+check "not counted as indexed before the readback" test "$(events indexed)" = 0 -a "$(in_state)" = 1
+later 5; run_sorter 0
+check "indexed on the next pass, by the readback" test "$(events indexed "$FILM")" = 1 -a "$(in_state)" = 0
+later 60; run_sorter 0; later 600; run_sorter 0
+check "asked only once" test "$(requests 1)" = 1 -a "$(events refresh_requested)" = 1
+check "no whole-library scan was ever requested" no_whole_scan
+check "the TV library was not asked" test "$(requests 3)" = 0
+check "events are whole lines: time, event, section, path as queued" \
+  test "$(awk -F'\t' 'NF == 4 && $1 ~ /^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:]{8}Z$/ && $3 == "1"' "$T/state/refresh_events.tsv" | wc -l | tr -d ' ')" = 3
+check "in the order listed, refresh_requested, indexed" \
+  test "$(cut -f2 "$T/state/refresh_events.tsv" | tr '\n' ' ')" = "listed refresh_requested indexed "
+check "every run exited 0" test "$status" = 0
+teardown
+
+echo "a file that is still growing is held back until its size has stopped changing"
+setup
+F="$T/movies/Growing Film (2026)/Growing.Film.2026.mkv"
+make_video "$F"; queue 1 "$F"
+run_refresh
+later 200; echo "more" >> "$F"; run_refresh
+check "not ready on the call that sees a new size, however long since the last" test "$(events listed)" = 0 -a "$(requests 1)" = 0
+later 100; run_refresh
+check "not ready 100s after the size changed" test "$(events listed)" = 0 -a "$(requests 1)" = 0
+later 81; run_refresh
+check "ready once the same size was seen 180s apart" test "$(events listed "$F")" = 1 -a "$(requests 1)" = 1
+teardown
+
+echo "an empty file is never ready"
+setup
+F="$T/movies/Empty Film (2026)/Empty.Film.2026.mkv"
+mkdir -p "$(dirname "$F")"; : > "$F"; queue 1 "$F"
+run_refresh; later 200; run_refresh; later 200; run_refresh
+check "not listed, not requested" test "$(events listed)" = 0 -a "$(requests 1)" = 0 -a "$(in_state)" = 1
+teardown
+
+echo "Plex is not asked while a folder's listing repeats names or lacks the file"
+setup
+F="$T/movies/New Film (2026)/New.Film.2026.mkv"
+queue_ready 1 "$F"
+echo "$T/movies" > "$T/looping"      # the movie's own folder lists fine; the top level loops
+run_refresh; later 5; run_refresh
+check "held back while the top folder loops" test "$(requests 1)" = 0 -a "$(events listed)" = 0
+check "the log says why" grep -q "lists repeated names (SMB fault)" "$T/run.log"
+echo "$T/movies/New Film (2026)" > "$T/looping"
+later 5; run_refresh
+check "held back while the movie's own folder loops" test "$(requests 1)" = 0
 : > "$T/looping"
-run_sorter 0 0
-check "refreshed once it is healthy" test "$(refreshes 1)" = 1
+# the listing loses the new file (it is still there on disk)
+cat > "$T/bin/ls" <<EOF
+#!/bin/sh
+[ "\$1" = "-f" ] && { /bin/ls -f "\$2" | grep -v "New.Film.2026.mkv"; exit 0; }
+exec /bin/ls "\$@"
+EOF
+later 5; run_refresh
+check "held back while the file is not in the listing" test "$(requests 1)" = 0 -a "$(events listed)" = 0
+rm "$T/bin/ls"
+later 5; run_refresh
+check "asked once the listings are healthy" test "$(requests 1)" = 1 -a "$(events listed "$F")" = 1
 teardown
 
-echo "a path queued by another job is refreshed like a copy of our own"
+echo "one request per folder: a path queued twice, and two files in one folder"
 setup
-mkdir -p "$T/movies/Queued Film (2026)"; make_video "$T/movies/Queued Film (2026)/Queued.Film.2026.mkv"
-echo "$T/movies/Queued Film (2026)/Queued.Film.2026.mkv" > "$T/state/refresh_pending_1"
-run_sorter 0 300
-check "not refreshed inside the delay" test "$(refreshes 1)" = 0
-run_sorter 0 0
-check "refreshed once the delay has passed" test "$(refreshes 1)" = 1
-check "queue emptied" test ! -e "$T/state/refresh_pending_1" -a ! -e "$T/state/refresh_draining_1"
+A="$T/tv/Show/Season 01/Show S01E01.mkv"; B="$T/tv/Show/Season 01/Show S01E02.mkv"
+make_video "$A"; make_video "$B"
+queue 3 "$A"; queue 3 "$A"; queue 3 "$B"
+run_refresh
+check "the path queued twice is one entry" test "$(in_state)" = 2
+queue 3 "$A"; later 181; run_refresh
+check "queued a third time while under way: still one entry" test "$(in_state)" = 2
+check "one request covers both files" test "$(requests 3)" = 1 -a "$(requests 3 "$T/tv/Show/Season 01")" = 1
+check "each file has its own events" test "$(events refresh_requested "$A")" = 1 -a "$(events refresh_requested "$B")" = 1
+later 5; run_refresh
+check "both indexed" test "$(events indexed)" = 2 -a "$(in_state)" = 0
 teardown
 
-echo "a copy reported while the queue is being checked holds the refresh back and is not lost"
+echo "one outstanding request per folder: a later file waits until the earlier request is due again"
 setup
-mkdir -p "$T/movies/First Film (2026)" "$T/movies/Late Film (2026)"
-make_video "$T/movies/First Film (2026)/First.Film.2026.mkv"; make_video "$T/movies/Late Film (2026)/Late.Film.2026.mkv"
-echo "$T/movies/First Film (2026)/First.Film.2026.mkv" > "$T/state/refresh_pending_1"
-echo "$T/movies/Late Film (2026)/Late.Film.2026.mkv" > "$T/late_copy"
-run_sorter 0 0
-check "no refresh on the run the late copy arrived in" test "$(refreshes 1)" = 0
-check "both paths are still queued" test "$(sort -u "$T/state/refresh_pending_1" | wc -l | tr -d ' ')" = 2
-check "nothing left in the draining file" test ! -e "$T/state/refresh_draining_1"
-run_sorter 0 300
-check "the late copy restarts the delay" test "$(refreshes 1)" = 0
-run_sorter 0 0
-check "refreshed once on a later run" test "$(refreshes 1)" = 1
-check "queue emptied afterwards" test ! -e "$T/state/refresh_pending_1" -a ! -e "$T/state/refresh_draining_1"
+: > "$T/auto_index"
+A="$T/tv/Show/Season 01/Show S01E01.mkv"; B="$T/tv/Show/Season 01/Show S01E02.mkv"
+make_video "$A"; queue 3 "$A"; SETTLE=10 run_refresh
+later 11; make_video "$B"; queue 3 "$B"; SETTLE=10 run_refresh       # A asked for; B seen for the first time
+check "first file requested" test "$(requests 3)" = 1 -a "$(events refresh_requested "$A")" = 1
+later 11; SETTLE=10 run_refresh                                      # B ready; A's request 11s old
+check "B is listed but not asked for while A's request is outstanding" test "$(events listed "$B")" = 1 -a "$(requests 3)" = 1
+later 30; SETTLE=10 run_refresh
+check "still one request 41s in" test "$(requests 3)" = 1
+later 20; SETTLE=10 run_refresh                                      # 61s: A is due again
+check "A's second request and B's first went as one request" \
+  test "$(requests 3)" = 2 -a "$(events refresh_requested "$A")" = 2 -a "$(events refresh_requested "$B")" = 1
 teardown
 
-echo "a queue left half-drained by a killed run is recovered"
+echo "Plex is not asked while it reports that library scanning; one request per library per pass"
 setup
-mkdir -p "$T/movies/Crash Film (2026)"; make_video "$T/movies/Crash Film (2026)/Crash.Film.2026.mkv"
-echo "$T/movies/Crash Film (2026)/Crash.Film.2026.mkv" > "$T/state/refresh_draining_1"
-run_sorter 0 0
-check "refreshed from the recovered queue" test "$(refreshes 1)" = 1
-check "nothing left behind" test ! -e "$T/state/refresh_pending_1" -a ! -e "$T/state/refresh_draining_1"
+A="$T/movies/First Film (2026)/First.Film.2026.mkv"; B="$T/movies/Second Film (2026)/Second.Film.2026.mkv"
+make_video "$A"; make_video "$B"; queue 1 "$A"; queue 1 "$B"
+run_refresh; later 181
+echo 1 > "$T/scanning"
+run_refresh; later 5; run_refresh
+check "listed, but nothing asked while library 1 is scanning" test "$(events listed)" = 2 -a "$(requests 1)" = 0
+echo 3 > "$T/scanning"
+later 5; run_refresh
+check "another library scanning does not hold it; one folder asked in this pass" test "$(requests 1)" = 1
+later 5; run_refresh
+check "the second folder asked on the next pass" test "$(requests 1)" = 2
+check "one request for each folder" test "$(requests 1 "$T/movies/First Film (2026)")" = 1 -a "$(requests 1 "$T/movies/Second Film (2026)")" = 1
+later 5; run_refresh
+check "both indexed" test "$(events indexed)" = 2
+check "no whole-library scan" no_whole_scan
 teardown
 
-echo "a recovered queue is merged with newer entries, not written over them"
+echo "a TV episode copied by the sorter asks the TV library for its season folder"
 setup
-mkdir -p "$T/movies/Old Film (2026)" "$T/movies/New Film (2026)"
-make_video "$T/movies/Old Film (2026)/Old.Film.2026.mkv"; make_video "$T/movies/New Film (2026)/New.Film.2026.mkv"
-echo "$T/movies/Old Film (2026)/Old.Film.2026.mkv" > "$T/state/refresh_draining_1"
-echo "$T/movies/New Film (2026)/New.Film.2026.mkv" > "$T/state/refresh_pending_1"
-run_sorter 0 300
-check "both paths queued, none refreshed yet" test "$(sort -u "$T/state/refresh_pending_1" | wc -l | tr -d ' ')" = 2 -a "$(refreshes 1)" = 0
+make_video "$T/downloads/The Show S03E07 1080p.mkv"
+run_sorter 0; later 181; run_sorter 0; later 5; run_sorter 0
+check "season folder requested in library 3" test "$(requests 3 "$T/tv/The Show/Season 03")" = 1 -a "$(requests 3)" = 1
+check "movie library not asked" test "$(requests 1)" = 0
+check "looked up as an episode" grep -qxF "3${TAB}4" "$T/lookup_types"
+check "indexed" test "$(events indexed "$T/tv/The Show/Season 03/The Show S03E07 1080p.mkv")" = 1
 teardown
 
-echo "a bad listing or a failed refresh keeps the queue and its age"
+echo "an extra library from the config (audiobooks, section 17) is still drained"
 setup
-mkdir -p "$T/movies/Held Film (2026)"; make_video "$T/movies/Held Film (2026)/Held.Film.2026.mkv"
-echo "$T/movies/Held Film (2026)/Held.Film.2026.mkv" > "$T/state/refresh_pending_1"
-touch -t 202601010000 "$T/state/refresh_pending_1" "$T/age_ref"
-echo "$T/movies" > "$T/looping"
-run_sorter 0 60
-check "held back while the listing is bad" test "$(refreshes 1)" = 0 -a -s "$T/state/refresh_pending_1" -a ! -e "$T/state/refresh_draining_1"
-check "queue keeps its age (retried every run, not every delay)" test "$(stat -f %m "$T/state/refresh_pending_1")" = "$(stat -f %m "$T/age_ref")"
-: > "$T/looping"; echo down > "$T/plex_down"
-run_sorter 0 60
-check "refresh tried and failed: still queued" test "$(refreshes 1)" = 1 -a -s "$T/state/refresh_pending_1" -a ! -e "$T/state/refresh_draining_1"
-: > "$T/plex_down"
-run_sorter 0 60
-check "refreshed on the next run" test "$(refreshes 1)" = 2 -a ! -e "$T/state/refresh_pending_1"
-teardown
-
-echo "an extra library from the config is drained too, with its own top folder checked"
-setup
-mkdir -p "$T/audio/Some Author/Some Book"; make_video "$T/audio/Some Author/Some Book/book.mkv"
 echo "EXTRA_REFRESH_SECTIONS=(\"17|audiobooks|$T/audio\")" >> "$T/config.sh"
-echo "$T/audio/Some Author/Some Book/book.mkv" > "$T/state/refresh_pending_17"
+F="$T/audio/Some Author/Some Book/01 - Chapter.mp3"
+queue_ready 17 "$F"
 echo "$T/audio" > "$T/looping"
-run_sorter 0 0
-check "held back while the extra library's top folder lists badly" test "$(refreshes 17)" = 0
+run_refresh
+check "held back while the extra library's top folder lists badly" test "$(requests 17)" = 0
 : > "$T/looping"
-run_sorter 0 0
-check "extra library refreshed" test "$(refreshes 17)" = 1
-check "movies and TV not refreshed" test "$(refreshes 1)" = 0 -a "$(refreshes 3)" = 0
+later 5; run_refresh
+check "the book's folder requested in library 17" test "$(requests 17 "$T/audio/Some Author/Some Book")" = 1
+later 5; run_refresh
+check "looked up as a track, and indexed" test "$(events indexed "$F")" = 1 && grep -qxF "17${TAB}10" "$T/lookup_types"
+check "movies and TV not asked" test "$(requests 1)" = 0 -a "$(requests 3)" = 0
+teardown
+
+echo "a library not in the config is not drained"
+setup
+F="$T/audio/Some Author/Some Book/01 - Chapter.mp3"
+make_video "$F"; queue 17 "$F"
+run_refresh; later 181; run_refresh
+check "its queue file is left alone" test -s "$T/state/refresh_pending_17" -a "$(requests 17)" = 0
+teardown
+
+echo "an upgrade is not indexed until Plex has the new file's path"
+setup
+: > "$T/auto_index"
+OLD="$T/movies/Some Film (2019)/Some.Film.2019.720p.mkv"; NEW="$T/movies/Some Film (2019)/Some.Film.2019.1080p.mkv"
+make_video "$OLD"; echo "$OLD" > "$T/indexed"
+queue_ready 1 "$NEW"
+run_refresh; later 5; run_refresh; later 5; run_refresh
+check "requested, but the old file in the same folder does not count" test "$(requests 1)" = 1 -a "$(events indexed)" = 0 -a "$(in_state)" = 1
+echo "$NEW" >> "$T/indexed"
+later 5; run_refresh
+check "indexed once Plex has the queued path" test "$(events indexed "$NEW")" = 1 -a "$(in_state)" = 0
+teardown
+
+echo "a file directly in a library's top folder is refused: asking would scan the whole library"
+setup
+F="$T/movies/Loose.Film.2026.mkv"
+make_video "$F"; queue 1 "$F"
+run_refresh; first=$status; later 181; run_refresh; later 5; run_refresh
+check "never requested" test "$(requests 1)" = 0 && no_whole_scan
+check "dropped with a not_requested event and a log line" test "$(in_state)" = 0 -a "$(events not_requested "$F")" = 1 && grep -q "left to Plex's own scan" "$T/run.log"
+check "not a failure" test "$first" = 0 -a "$status" = 0
+teardown
+
+echo "a file outside the library's folders in Plex is refused too"
+setup
+F="$T/elsewhere/Stray Film (2026)/Stray.Film.2026.mkv"
+queue_ready 1 "$F"
+run_refresh
+check "never requested, dropped, exit 1" test "$(requests 1)" = 0 -a "$(in_state)" = 0 -a "$status" = 1 -a "$(events not_requested "$F")" = 1
+teardown
+
+echo "folder names with spaces, & and accents reach Plex whole"
+setup
+F="$T/movies/Songbirds & Snakes - Pokémon #1 (2023)/Songbirds & Snakes é.mkv"
+queue_ready 1 "$F"
+run_refresh; later 5; run_refresh
+check "the request names the exact folder" test "$(requests 1 "$T/movies/Songbirds & Snakes - Pokémon #1 (2023)")" = 1
+check "the path is percent-encoded in the URL" bash -c 'grep "refresh?path=" "$1" | grep -q "Songbirds%20%26%20Snakes" && ! grep "refresh?path=" "$1" | grep -q "[ &#+]"' _ "$T/plex_calls"
+check "indexed" test "$(events indexed "$F")" = 1
+teardown
+
+echo "Plex not answering: files stay queued and the retry clock does not start"
+setup
+: > "$T/auto_index"
+F="$T/movies/New Film (2026)/New.Film.2026.mkv"
+queue_ready 1 "$F"
+echo down > "$T/plex_down"
+run_refresh
+check "exit 1, nothing recorded as requested, file kept" test "$status" = 1 -a "$(events refresh_requested)" = 0 -a "$(in_state)" = 1
+later 2000; run_refresh
+check "still kept after a long outage" test "$status" = 1 -a "$(in_state)" = 1 -a "$(events not_indexed)" = 0
+: > "$T/plex_down"
+later 5; run_refresh
+check "asked as soon as Plex answers" test "$status" = 0 -a "$(requests 1)" = 1 -a "$(events refresh_requested "$F")" = 1
+
+echo "not indexed: asked again at 1, 3 and 7 minutes, given up at 10"
+later 30; run_refresh
+check "30s: not asked again" test "$(requests 1)" = 1
+later 31; run_refresh
+check "1 minute: second request" test "$(requests 1)" = 2
+later 60; run_refresh
+check "2 minutes: nothing" test "$(requests 1)" = 2
+later 60; run_refresh
+check "3 minutes: third request" test "$(requests 1)" = 3
+later 200; run_refresh
+check "6m21s: nothing" test "$(requests 1)" = 3
+later 40; run_refresh
+check "7 minutes: fourth request" test "$(requests 1)" = 4 -a "$(events refresh_requested "$F")" = 4
+later 170; run_refresh
+check "9m51s: still waiting, exit 0" test "$(requests 1)" = 4 -a "$status" = 0 -a "$(in_state)" = 1
+later 10; run_refresh
+check "10 minutes: NOT INDEXED, exit 1, dropped" test "$status" = 1 -a "$(events not_indexed "$F")" = 1 -a "$(in_state)" = 0 && grep -q "NOT INDEXED" "$T/run.log"
+later 60; run_refresh
+check "the next pass is clean" test "$status" = 0 -a "$(requests 1)" = 4
+check "no whole-library fallback at any point" no_whole_scan
+teardown
+
+echo "an outage after the request is not counted against the file"
+setup
+: > "$T/auto_index"
+F="$T/movies/New Film (2026)/New.Film.2026.mkv"
+queue_ready 1 "$F"
+run_refresh
+later 10; echo down > "$T/plex_down"; run_refresh
+later 900; run_refresh
+: > "$T/plex_down"; later 5; run_refresh
+check "not given up when Plex comes back 15 minutes later" test "$(events not_indexed)" = 0 -a "$(in_state)" = 1
+echo "$F" > "$T/indexed"; later 5; run_refresh
+check "indexed once Plex has it" test "$(events indexed "$F")" = 1
+teardown
+
+echo "a pass killed mid-way leaves a whole state file and the next pass resumes"
+setup
+: > "$T/auto_index"
+A="$T/movies/First Film (2026)/First.Film.2026.mkv"; B="$T/movies/Second Film (2026)/Second.Film.2026.mkv"
+make_video "$A"; make_video "$B"; queue 1 "$A"; queue 1 "$B"
+run_refresh; later 181; run_refresh; later 5; run_refresh     # both requested
+echo "$A" > "$T/indexed"; echo "$B" >> "$T/indexed"
+echo "Second.Film" > "$T/hang"                                 # the readback of B never returns
+later 5
+( run_refresh ) & runner=$!
+sleep 2
+pkill -9 -f "^/usr/bin/ruby $REFRESH\$" 2>/dev/null; pkill -9 -f "$T/bin/curl" 2>/dev/null
+wait "$runner" 2>/dev/null
+check "A was indexed before the kill, B is still held" test "$(events indexed "$A")" = 1 -a "$(events indexed "$B")" = 0 -a "$(in_state)" = 1
+: > "$T/hang"
+later 5; run_refresh
+check "the next pass is not locked out and finishes B" test "$status" = 0 -a "$(events indexed "$B")" = 1 -a "$(in_state)" = 0
+check "nothing indexed twice, nothing asked twice" test "$(events indexed)" = 2 -a "$(requests 1)" = 2
+teardown
+
+echo "two calls at once: the second exits 0 and asks Plex nothing"
+setup
+F="$T/movies/New Film (2026)/New.Film.2026.mkv"
+queue_ready 1 "$F"
+echo 2 > "$T/slow"                     # the first call spends two seconds on Plex's library list
+( run_refresh; echo "$status" > "$T/first_status" ) & runner=$!
+for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do [ -s "$T/plex_calls" ] && break; sleep 0.1; done
+before=$(wc -l < "$T/plex_calls" | tr -d ' ')     # the first call is now inside that Plex call, lock held
+run_refresh
+check "the second call exits 0" test "$status" = 0
+check "the second call made no Plex call" test "$before" = 1 -a "$(wc -l < "$T/plex_calls" | tr -d ' ')" = 1
+wait "$runner"
+check "the first call finished normally" test "$(cat "$T/first_status")" = 0
+check "the folder was asked for once" test "$(requests 1)" = 1 -a "$(events refresh_requested)" = 1
+teardown
+
+echo "cutover: queue files left by the old video_sorter.sh are adopted"
+setup
+A="$T/movies/Old Film (2026)/Old.Film.2026.mkv"; B="$T/movies/New Film (2026)/New.Film.2026.mkv"; C="$T/movies/Third Film (2026)/Third.Film.2026.mkv"
+make_video "$A"; make_video "$B"; make_video "$C"
+echo "$A" > "$T/state/refresh_draining_1"       # the old script was mid-drain
+echo "$B" > "$T/state/refresh_pending_1"
+echo "$C" > "$T/state/refresh_intake_1"         # a new pass was killed after renaming
+run_refresh
+check "all three taken in" test "$(in_state)" = 3
+check "no queue file left behind" test ! -e "$T/state/refresh_draining_1" -a ! -e "$T/state/refresh_pending_1" -a ! -e "$T/state/refresh_intake_1"
+later 181; run_refresh; later 5; run_refresh; later 5; run_refresh; later 5; run_refresh; later 5; run_refresh
+check "each folder asked for once, all indexed" test "$(requests 1)" = 3 -a "$(events indexed)" = 3 -a "$(in_state)" = 0
+teardown
+
+echo "an unreadable state file is set aside, not fatal"
+setup
+echo "{not json" > "$T/state/refresh_state.json"
+F="$T/movies/New Film (2026)/New.Film.2026.mkv"; make_video "$F"; queue 1 "$F"
+run_refresh
+check "exit 1 once, the bad file kept aside, the new file taken in" test "$status" = 1 -a "$(in_state)" = 1 -a -n "$(ls "$T/state" | grep 'refresh_state.json.bad-')"
+later 5; run_refresh
+check "clean afterwards" test "$status" = 0
+teardown
+
+echo "an idle pass asks Plex nothing; a pass out of time stops and keeps its files"
+setup
+run_refresh
+check "empty queue: exit 0, no Plex call" test "$status" = 0 -a ! -s "$T/plex_calls"
+F="$T/movies/New Film (2026)/New.Film.2026.mkv"
+queue_ready 1 "$F"
+BUDGET=0 run_refresh
+check "no time left: no Plex call, file kept" test ! -s "$T/plex_calls" -a "$(in_state)" = 1
+later 5; run_refresh
+check "the next pass carries on" test "$(requests 1)" = 1
+teardown
+
+echo "the Plex token is never an argument, a log line or in the state"
+setup
+F="$T/movies/New Film (2026)/New.Film.2026.mkv"
+queue_ready 1 "$F"
+run_refresh; later 5; run_refresh
+check "Plex was asked and answered" test "$(requests 1)" = 1 -a "$(events indexed)" = 1
+check "token not in any curl argument" bash -c '! grep -qF test-token "$1"' _ "$T/curl_args"
+check "token sent to curl on stdin" grep -qF test-token "$T/curl_stdin"
+check "token not in the log, the state or the events" bash -c '! grep -rqF test-token "$1/run.log" "$1/state"' _ "$T"
+teardown
+
+echo "without a token nothing is asked and the files are kept"
+setup
+: > "$T/config.sh"
+F="$T/movies/New Film (2026)/New.Film.2026.mkv"
+queue_ready 1 "$F"
+run_refresh
+check "exit 1, no Plex call, file kept" test "$status" = 1 -a ! -s "$T/plex_calls" -a "$(in_state)" = 1
+teardown
+
+echo "installed copy: config.local.sh is found beside the script, whatever the caller's folder"
+setup
+mkdir "$T/install"; cp "$ROOT/plex_refresh" "$ROOT/config.sh" "$ROOT/video_sorter.sh" "$T/install/"
+echo 'PLEX_TOKEN="beside-token"' > "$T/install/config.local.sh"
+F="$T/movies/New Film (2026)/New.Film.2026.mkv"; make_video "$F"; queue 1 "$F"
+installed() {
+  ( cd / && PATH="$T/bin:$PATH" MOVIE_DESTINATION="$T/movies" TV_DESTINATION="$T/tv" STATE_DIR="$T/state" \
+      PLEX_REFRESH_NOW="$NOW" PLEX_REFRESH_FIXTURE=1 "$T/install/plex_refresh" >> "$T/run.log" 2>&1 )
+}
+installed; later 181; installed
+check "the token from config.local.sh reached curl" grep -qF beside-token "$T/curl_stdin"
+check "the folder was asked for" test "$(requests 1)" = 1
+teardown
+
+echo "an unknown argument does nothing"
+setup
+F="$T/movies/New Film (2026)/New.Film.2026.mkv"; make_video "$F"; queue 1 "$F"
+run_refresh --chek
+check "exit 2, queue untouched, no Plex call" test "$status" = 2 -a -s "$T/state/refresh_pending_1" -a ! -s "$T/plex_calls"
+teardown
+
+# --- plex_refresh --check (gates 1 and 2), against the stub ---
+
+check_fixture() {
+  setup
+  : > "$T/auto_index"
+  MOVIE="$T/movies/Old Film (2020)/Old.Film.2020.mkv"; EPISODE="$T/tv/Old Show/Season 01/Old Show S01E01.mkv"
+  make_video "$MOVIE"; make_video "$EPISODE"
+  printf '%s\n%s\n' "$MOVIE" "$EPISODE" > "$T/indexed"
+  echo scoped > "$T/log_mode"
+  queue 1 "$T/movies/Waiting Film (2026)/Waiting.Film.2026.mkv"     # the queue must not be touched
+}
+gate() {  # the result recorded for a gate in gates.jsonl
+  /usr/bin/ruby -rjson -e 'r = File.readlines(ARGV[0]).map { |l| JSON.parse(l) }.select { |x| x["gate"] == ARGV[1] }.last; puts r ? r["result"] : "none"' "$T/state/gates.jsonl" "$1"
+}
+
+echo "--check: both gates pass against a Plex that scans only the folder"
+check_fixture
+run_refresh --check
+check "exit 0" test "$status" = 0
+check "gate 1 PASS with the counts and the folder" grep -q "^gate-1: PASS  library 1 count 1 -> 1; scan lines inside the folder 1, outside it 0; .*folder: $T/movies/Old Film (2020)\$" "$T/run.log"
+check "gate 2 PASS for the film and the episode" bash -c 'grep "^gate-2: PASS" "$1" | grep -q "movie found by path.*episode found by path"' _ "$T/run.log"
+check "one scan request, for that folder" test "$(requests 1 "$T/movies/Old Film (2020)")" = 1 -a "$(wc -l < "$T/refresh_requests" | tr -d ' ')" = 1
+check "rows written to gates.jsonl, marked as a fixture run here" test "$(gate gate-1)" = pass -a "$(gate gate-2)" = pass && grep -q '"run":"fixture"' "$T/state/gates.jsonl"
+check "the queue, the state and the events file are untouched" test -s "$T/state/refresh_pending_1" -a ! -e "$T/state/refresh_state.json" -a ! -e "$T/state/refresh_events.tsv"
+check "the token is not printed or recorded" bash -c '! grep -rqF test-token "$1/run.log" "$1/state" "$1/curl_args"' _ "$T"
+check "no whole-library scan" no_whole_scan
+teardown
+
+echo "--check: gate 1 fails when the item count changes"
+check_fixture; echo yes > "$T/count_drift"
+run_refresh --check
+check "FAIL, exit 1" test "$status" = 1 -a "$(gate gate-1)" = fail && grep -q "^gate-1: FAIL  the item count changed. library 1 count 1 -> 2" "$T/run.log"
+teardown
+
+echo "--check: gate 1 fails when Plex's log shows the folder was dropped from the request"
+check_fixture; echo dropped > "$T/log_mode"
+run_refresh --check
+check "FAIL, exit 1" test "$status" = 1 -a "$(gate gate-1)" = fail && grep -q "^gate-1: FAIL  Plex's log shows the request without its folder" "$T/run.log"
+teardown
+
+echo "--check: gate 1 fails when Plex's log shows another folder of the library scanned"
+check_fixture; echo outside > "$T/log_mode"
+run_refresh --check
+check "FAIL, naming the folder" test "$status" = 1 -a "$(gate gate-1)" = fail && grep -q "scanned outside the folder: $T/movies/Some Other Film (2001)" "$T/run.log"
+teardown
+
+echo "--check: an unchanged count with nothing in Plex's log is not a pass"
+check_fixture; echo none > "$T/log_mode"
+run_refresh --check
+check "count unchanged, log not confirmed; exit 1" test "$status" = 1 -a "$(gate gate-1)" = "count unchanged, log not confirmed" && grep -q "^gate-1: count unchanged, log not confirmed" "$T/run.log"
+check "gate 2 still reported" test "$(gate gate-2)" = pass
+teardown
+
+echo "--check: a whole-library scan asked for by something else is no sample, not a fail"
+check_fixture; echo other_whole > "$T/log_mode"
+run_refresh --check
+check "no sample; exit 1" test "$status" = 1 -a "$(gate gate-1)" = "no sample" && grep -q "^gate-1: no sample  something else asked for a whole scan" "$T/run.log"
+teardown
+
+echo "--check: no sample when no movie folder has been unchanged long enough"
+check_fixture
+MIN_AGE=3600 run_refresh --check
+check "no sample for both; exit 1; Plex not asked to scan" test "$status" = 1 -a "$(gate gate-1)" = "no sample" -a "$(gate gate-2)" = "no sample" -a ! -s "$T/refresh_requests"
+teardown
+
+echo "--check: gate 2 fails when Plex does not return the episode by its path"
+check_fixture; echo "$MOVIE" > "$T/indexed"
+run_refresh --check
+check "FAIL, exit 1, gate 1 unaffected" test "$status" = 1 -a "$(gate gate-2)" = fail -a "$(gate gate-1)" = pass && grep -q "episode NOT found by path" "$T/run.log"
+teardown
+
+echo "--check: Plex not answering is no sample"
+check_fixture; echo down > "$T/plex_down"
+run_refresh --check
+check "no sample; exit 1" test "$status" = 1 -a "$(gate gate-1)" = "no sample" -a "$(gate gate-2)" = "no sample"
 teardown
 
 echo

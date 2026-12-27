@@ -2,7 +2,12 @@
 # Token: see https://support.plex.tv/articles/204059436
 PLEX_TOKEN="your-plex-token-here"
 
-# Optional: more Plex libraries whose queued refreshes video_sorter drains
+# Optional: seconds a new file's size must stay the same before plex_refresh asks Plex to
+# scan its folder. Default 180. 15 brings import-to-Plex under a minute; set it only after
+# `plex_refresh --check` has passed gate 1 (README, "plex_refresh").
+# REFRESH_SETTLE=180
+
+# Optional: more Plex libraries whose queued files plex_refresh handles
 # ("section id|name|top folder"). Other jobs append paths to
 # ~/.local/state/video_sorter/refresh_pending_<section id>.
 # EXTRA_REFRESH_SECTIONS=("17|audiobooks|/Volumes/Media/Audiobooks")

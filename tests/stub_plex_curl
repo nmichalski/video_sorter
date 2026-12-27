@@ -1,0 +1,128 @@
+#!/usr/bin/ruby
+# A stand-in for curl that plays Plex, for tests/test_video_sorter.sh only. The test
+# copies it to <temp>/bin/curl; everything it knows is in files in <temp>:
+#
+#   plex_down         non-empty: every call fails (curl exit 7)
+#   scanning          section ids Plex reports as scanning, one per line
+#   indexed           file paths Plex "has", one per line
+#   auto_index        non-empty: a scan request indexes every file in that folder
+#   count_drift       non-empty: a scan request also adds an unrelated item
+#   slow              seconds to take over the library list
+#   hang              a call whose URL contains this text sleeps 30s
+#   log_mode          what the fake Plex log gets for a scan request (see below)
+#
+# It records: curl_args (every argument), curl_stdin (what came with "-K -"),
+# plex_calls (every URL), refresh_requests ("<section>\t<folder>" per scan request)
+# and full_scans (a refresh with no path=, which the real script must never send).
+require "json"
+require "uri"
+require "find"
+require "fileutils"
+
+Encoding.default_external = Encoding::UTF_8
+
+T = File.dirname(File.dirname(File.expand_path(__FILE__)))
+LIBRARIES = { "1" => ["movie", "#{T}/movies"], "3" => ["show", "#{T}/tv"], "17" => ["artist", "#{T}/audio"] }.freeze
+
+def flag(name)
+  File.exist?("#{T}/#{name}") ? File.read("#{T}/#{name}").strip : ""
+end
+
+def lines(name)
+  File.exist?("#{T}/#{name}") ? File.read("#{T}/#{name}").split("\n").reject(&:empty?) : []
+end
+
+def add(name, line)
+  File.open("#{T}/#{name}", "a") { |f| f.puts line }
+end
+
+def nfc(s)
+  s.dup.force_encoding("UTF-8").unicode_normalize(:nfc)
+end
+
+url = nil
+prev = nil
+ARGV.each do |arg|
+  add("curl_args", arg)
+  if arg.start_with?("http")
+    url = arg
+    add("plex_calls", arg)
+  end
+  File.open("#{T}/curl_stdin", "a") { |f| f.write($stdin.read) } if prev == "-K" && arg == "-"
+  prev = arg
+end
+exit 7 unless flag("plex_down").empty?
+exit 2 if url.nil?
+sleep 30 if !flag("hang").empty? && url.include?(flag("hang"))
+
+uri = URI.parse(url)
+query = URI.decode_www_form(uri.query.to_s).to_h
+out = {}
+
+def plex_log(section, folder, raw_query)
+  mode = flag("log_mode")
+  return if mode.empty? || mode == "none"
+
+  FileUtils.mkdir_p("#{T}/plexlog")
+  stamp = Time.now.strftime("%b %d, %Y %H:%M:%S.%L")
+  root = LIBRARIES[section][1]
+  rows = ["DEBUG - Request: [127.0.0.1:50592 (Subnet)] GET /library/sections/#{section}/refresh?#{raw_query} (4 live) #aaa111 Signed-in Token (someone)"]
+  rows << "DEBUG - [Req#aaa111] Library Updater: Requested that section #{section} be updated, force=0, subdir=#{mode == 'dropped' ? '' : folder} iTunes=0"
+  if mode == "dropped"
+    rows << "DEBUG - Scanner: Processing directory #{root} (parent: no)"
+    rows << "DEBUG - Scanner: Processing directory #{root}/Some Other Film (2001) (parent: yes)"
+  else
+    rows << "DEBUG - Scanner: Processing directory #{folder} (parent: no)"
+  end
+  rows << "DEBUG - Scanner: Processing directory #{root}/Some Other Film (2001) (parent: yes)" if mode == "outside"
+  rows << "DEBUG - Scanner: Processing directory #{T}/elsewhere/Another Library (parent: no)" if mode == "scoped"
+  if mode == "other_whole"
+    rows << "DEBUG - Request: [192.168.1.184:50593 (Subnet)] GET /library/sections/#{section}/refresh (4 live) #bbb222 Signed-in Token (someone)"
+    rows << "DEBUG - [Req#bbb222] Library Updater: Requested that section #{section} be updated, force=0, subdir= iTunes=0"
+    rows << "DEBUG - Scanner: Processing directory #{root} (parent: no)"
+  end
+  File.open("#{T}/plexlog/Plex Media Server.log", "a") { |f| rows.each { |r| f.puts "#{stamp} [0x16dbe7000] #{r}" } }
+end
+
+case uri.path
+when "/library/sections"
+  sleep flag("slow").to_f unless flag("slow").empty?
+  scanning = lines("scanning")
+  out = { "MediaContainer" => { "Directory" => LIBRARIES.map do |id, (type, root)|
+    { "key" => id, "type" => type, "refreshing" => scanning.include?(id), "Location" => [{ "id" => 1, "path" => root }] }
+  end } }
+when %r{\A/library/sections/(\d+)/refresh\z}
+  section = Regexp.last_match(1)
+  if query["path"]
+    add("refresh_requests", "#{section}\t#{query['path']}")
+    if !flag("auto_index").empty? && File.directory?(query["path"])
+      have = lines("indexed")
+      Find.find(query["path"]) { |f| add("indexed", f) if File.file?(f) && !have.include?(f) }
+    end
+    add("indexed", "#{LIBRARIES[section][1]}/Drift (1999)/Drift.1999.mkv") unless flag("count_drift").empty?
+    plex_log(section, query["path"], uri.query)
+  else
+    add("full_scans", section)
+  end
+  puts ""
+  exit 0
+when %r{\A/library/sections/(\d+)/all\z}
+  section = Regexp.last_match(1)
+  root = LIBRARIES[section][1]
+  add("lookup_types", "#{section}\t#{query['type']}") if query["file"]
+  have = lines("indexed").select { |f| f.start_with?(root + "/") }
+  if query["X-Plex-Container-Size"] == "0"
+    out = { "MediaContainer" => { "size" => 0, "totalSize" => have.length } }
+  else
+    # A sloppy filter on purpose: everything indexed in the asked file's folder comes
+    # back, so the caller has to compare paths itself.
+    wanted = File.dirname(nfc(query["file"].to_s))
+    hits = have.select { |f| File.dirname(nfc(f)) == wanted }
+    out = { "MediaContainer" => { "size" => hits.length, "Metadata" => hits.map do |f|
+      { "title" => File.basename(f), "Media" => [{ "Part" => [{ "file" => f }] }] }
+    end } }
+  end
+else
+  exit 22
+end
+puts JSON.generate(out)

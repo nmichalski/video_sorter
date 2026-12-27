@@ -1,0 +1,815 @@
+#!/usr/bin/ruby
+# plex_refresh: tells Plex about new files, one folder at a time.
+#
+#   plex_refresh            one pass over the queue; returns in a few seconds
+#   plex_refresh --check    gates 1 and 2 against the live Plex, by hand only
+#
+# Callers: video_sorter.sh (cron, once a minute) and ~/Code/arr-stack/bin/arr-import-watch
+# (every 5 seconds). The contract with the watcher is in ~/Code/arr-stack/README.md,
+# "Import to Plex to Seerr".
+#
+# One pass:
+#   1. Takes the lock. A call that finds it held exits 0 and asks Plex nothing.
+#   2. Takes in STATE_DIR/refresh_pending_<section> (one path per line; renamed before
+#      it is read, so a line appended at that moment lands in a new file) and merges it
+#      into refresh_state.json. The same path queued twice is one entry.
+#   3. A file is ready when its size is not zero and is the size seen on an earlier
+#      call at least REFRESH_SETTLE seconds ago, and its folder and the library's top
+#      folder list it with no repeated names. Nothing here sleeps.
+#   4. Asks Plex to scan the file's folder (refresh?path=), never the whole library:
+#      one outstanding request per folder, none while Plex says that library is
+#      scanning, one request per library per pass.
+#   5. Reads back by file path. Only an item whose file is the queued path counts.
+#   6. Asks again 1, 3 and 7 minutes after the first request; at 10 minutes it logs
+#      "NOT INDEXED", drops the file and exits 1 for that pass.
+#
+# Each step is appended to STATE_DIR/refresh_events.tsv:
+#   <UTC time>\t<event>\t<section>\t<path as queued>
+# with events listed, refresh_requested, indexed, not_indexed (and not_requested for a
+# file this script refuses to ask for).
+#
+# The Plex token is read from the config through a pipe and handed to curl on stdin.
+# It is never an argument, an environment variable or a log line.
+
+require "json"
+require "open3"
+require "time"
+require "fileutils"
+
+# cron gives no locale; every name here is UTF-8 whatever the caller's environment says.
+Encoding.default_external = Encoding::UTF_8
+Encoding.default_internal = nil
+
+HERE = File.dirname(File.realpath(__FILE__))
+VIDEO = /\.(mkv|mp4|avi|m4v)\z/i
+RETRY_AFTER = [60, 180, 420].freeze # seconds after the first request
+GIVE_UP_AFTER = 600                 # seconds after the first request
+UNREQUESTED_MAX_AGE = 86_400        # a file never ready, or never askable, is dropped after a day
+CURL_MAX_TIME = "5"
+BUDGET = (ENV["PLEX_REFRESH_BUDGET"] || 12).to_f # a pass starts no Plex call after this many seconds
+LEAF_TYPE = { "movie" => 1, "show" => 4, "artist" => 10 }.freeze
+STARTED = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+
+# The clock every decision uses. The tests set PLEX_REFRESH_NOW (epoch seconds) in
+# place of waiting; nothing else should.
+def now
+  ENV["PLEX_REFRESH_NOW"] ? ENV["PLEX_REFRESH_NOW"].to_f : Time.now.to_f
+end
+
+def iso(t)
+  Time.at(t).utc.strftime("%Y-%m-%dT%H:%M:%SZ")
+end
+
+def log(msg)
+  puts "[#{Time.now.strftime('%Y-%m-%d %H:%M:%S')}] Plex: #{msg}"
+  $stdout.flush
+end
+
+def nfc(s)
+  s.dup.force_encoding("UTF-8").scrub.unicode_normalize(:nfc)
+end
+
+# Runs a command with stderr thrown away. Returns [stdout, true/false]; a command
+# still running after the timeout is killed and counts as failed.
+def capture(argv, input: nil, timeout: 8)
+  out = nil
+  ok = false
+  Open3.popen2(*argv, err: File::NULL) do |stdin, stdout, thread|
+    reader = Thread.new { stdout.read }
+    begin
+      stdin.write(input) if input
+    rescue Errno::EPIPE
+      nil
+    end
+    stdin.close
+    if thread.join(timeout)
+      out = reader.value
+      ok = thread.value.success?
+    else
+      begin
+        Process.kill("KILL", thread.pid)
+      rescue StandardError
+        nil
+      end
+      reader.join(1)
+    end
+  end
+  [out.to_s, ok]
+rescue SystemCallError
+  ["", false]
+end
+
+# --- config -----------------------------------------------------------------------
+
+CONFIG_PRINTER = <<~'BASH'.freeze
+  source "$1" || exit 1
+  printf '%s\0' "PLEX_IP=$PLEX_IP" "PLEX_TOKEN=$PLEX_TOKEN" "STATE_DIR=$STATE_DIR" \
+    "REFRESH_SETTLE=$REFRESH_SETTLE" "CONFIG_FILE=$CONFIG_FILE" \
+    "PLEX_MOVIE_SECTION=$PLEX_MOVIE_SECTION" "PLEX_TV_SECTION=$PLEX_TV_SECTION" \
+    "MOVIE_DESTINATION=$MOVIE_DESTINATION" "TV_DESTINATION=$TV_DESTINATION"
+  for entry in "${REFRESH_SECTIONS[@]}"; do [ -n "$entry" ] && printf 'SECTION=%s\0' "$entry"; done
+  exit 0
+BASH
+
+def strip_slash(path)
+  path.length > 1 ? path.sub(%r{/+\z}, "") : path
+end
+
+def load_config
+  out, ok = capture(["/bin/bash", "-c", CONFIG_PRINTER, "plex_refresh-config", File.join(HERE, "config.sh")])
+  abort "plex_refresh: could not read #{File.join(HERE, 'config.sh')}" unless ok
+  cfg = { "sections" => {} }
+  out.force_encoding("UTF-8").scrub.split("\0").each do |pair|
+    key, value = pair.split("=", 2)
+    if key == "SECTION"
+      id, name, top = value.to_s.split("|", 3)
+      cfg["sections"][id] = { "name" => name.to_s, "top" => strip_slash(top.to_s) } unless id.to_s.empty?
+    else
+      cfg[key] = value.to_s
+    end
+  end
+  cfg["settle"] = cfg["REFRESH_SETTLE"].to_f
+  cfg
+end
+
+# --- Plex -------------------------------------------------------------------------
+
+def url_encode(text)
+  text.b.gsub(%r{[^A-Za-z0-9\-._~/]}) { |c| format("%%%02X", c.ord) }
+end
+
+class Plex
+  attr_reader :calls
+
+  def initialize(cfg)
+    @base = "http://#{cfg['PLEX_IP']}:32400"
+    @token = cfg["PLEX_TOKEN"].to_s
+    @calls = 0
+  end
+
+  def token?
+    !@token.empty?
+  end
+
+  # Returns the body, or nil when Plex did not answer with success.
+  def get(path_and_query)
+    @calls += 1
+    escaped = @token.gsub("\\", "\\\\\\\\").gsub('"', '\\"')
+    header = %(header = "X-Plex-Token: #{escaped}"\n)
+    body, ok = capture(["curl", "-K", "-", "-sf", "--max-time", CURL_MAX_TIME,
+                        "-H", "Accept: application/json", @base + path_and_query], input: header)
+    ok ? body : nil
+  end
+
+  # { "1" => { scanning:, type:, locations: [...] } }, or nil when Plex did not answer.
+  def sections
+    body = get("/library/sections") or return nil
+    list = JSON.parse(body).dig("MediaContainer", "Directory") || []
+    list.each_with_object({}) do |d, all|
+      all[d["key"].to_s] = {
+        scanning: [true, 1, "1", "true"].include?(d["refreshing"]),
+        type: d["type"].to_s,
+        locations: (d["Location"] || []).map { |l| strip_slash(nfc(l["path"].to_s)) }
+      }
+    end
+  rescue JSON::ParserError, TypeError, NoMethodError
+    nil
+  end
+
+  # Number of leaf items (films, episodes, tracks) in a library, or nil.
+  def count(section, type)
+    query = "/library/sections/#{section}/all?X-Plex-Container-Start=0&X-Plex-Container-Size=0"
+    query += "&type=#{LEAF_TYPE[type]}" if LEAF_TYPE[type]
+    body = get(query) or return nil
+    container = JSON.parse(body)["MediaContainer"] || {}
+    total = container["totalSize"] || container["size"]
+    total && total.to_i
+  rescue JSON::ParserError, TypeError
+    nil
+  end
+
+  # Is there an item whose file is exactly this path? Returns [true/false, items
+  # Plex sent back], or nil when Plex did not answer. Plex's own filter is not
+  # trusted: every file it returns is compared with the path here. A name with an
+  # accent can be stored either composed or decomposed, so both are asked for.
+  def has_file(section, type, path)
+    wanted = nfc(path)
+    returned = 0
+    [path, nfc(path), nfc(path).unicode_normalize(:nfd)].uniq.each do |form|
+      query = "/library/sections/#{section}/all?file=#{url_encode(form)}" \
+              "&X-Plex-Container-Start=0&X-Plex-Container-Size=50"
+      query += "&type=#{LEAF_TYPE[type]}" if LEAF_TYPE[type]
+      body = get(query) or return nil
+      items = JSON.parse(body).dig("MediaContainer", "Metadata") || []
+      returned += items.length
+      files = items.flat_map { |i| (i["Media"] || []).flat_map { |m| (m["Part"] || []).map { |p| p["file"].to_s } } }
+      return [true, returned] if files.any? { |f| nfc(f) == wanted }
+    end
+    [false, returned]
+  rescue JSON::ParserError, TypeError, NoMethodError
+    nil
+  end
+
+  # Ask for a scan of one folder. There is no call without path= in this file.
+  def scan_folder(section, folder)
+    !get("/library/sections/#{section}/refresh?path=#{url_encode(folder)}").nil?
+  end
+end
+
+# Strictly inside (never equal to) one of the library's folders as Plex has them. A
+# request for the library's own folder would be a whole-library scan.
+def inside_library?(folder, locations)
+  f = nfc(folder)
+  locations.any? { |loc| !loc.empty? && f.start_with?(loc + "/") }
+end
+
+# --- one pass over the queue ------------------------------------------------------
+
+class Pass
+  def initialize(cfg)
+    @cfg = cfg
+    @dir = cfg["STATE_DIR"]
+    @state_file = File.join(@dir, "refresh_state.json")
+    @events_file = File.join(@dir, "refresh_events.tsv")
+    @plex = Plex.new(cfg)
+    @failed = false
+    @now = now
+  end
+
+  def run
+    FileUtils.mkdir_p(@dir)
+    lock = File.open(File.join(@dir, "plex_refresh.lock"), File::RDWR | File::CREAT, 0o644)
+    return 0 unless lock.flock(File::LOCK_EX | File::LOCK_NB) # the other caller is at work
+
+    load_state
+    intake
+    return exit_code if @entries.empty?
+
+    drop_stale
+    check_readiness
+    talk_to_plex if @entries.values.any? { |e| e["listed_at"] }
+    save
+    exit_code
+  end
+
+  private
+
+  def exit_code
+    @failed ? 1 : 0
+  end
+
+  def load_state
+    @state = { "entries" => {}, "logged" => {} }
+    return @entries = @state["entries"] unless File.exist?(@state_file)
+
+    parsed = JSON.parse(File.read(@state_file))
+    raise TypeError unless parsed.is_a?(Hash) && parsed["entries"].is_a?(Hash)
+
+    @state = parsed
+    @state["logged"] = {} unless @state["logged"].is_a?(Hash)
+    @entries = @state["entries"]
+  rescue JSON::ParserError, TypeError
+    aside = "#{@state_file}.bad-#{Time.now.to_i}"
+    File.rename(@state_file, aside)
+    log "#{@state_file} could not be read; moved to #{aside} and started empty (files in it are left to Plex's own scan)"
+    @failed = true
+    @entries = @state["entries"]
+  end
+
+  # Written to a temp file and renamed, so a pass killed at any moment leaves a
+  # whole file. Called after every step that changes anything.
+  def save
+    @state["logged"].delete_if { |_, at| @now - at.to_f > 3600 || at.to_f > @now }
+    tmp = "#{@state_file}.tmp.#{Process.pid}"
+    File.write(tmp, JSON.generate(@state))
+    File.rename(tmp, @state_file)
+  end
+
+  def event(name, entry)
+    line = "#{iso(@now)}\t#{name}\t#{entry['section']}\t#{entry['path']}\n"
+    File.open(@events_file, File::WRONLY | File::APPEND | File::CREAT, 0o644) { |f| f.syswrite(line) }
+  end
+
+  # The same hold can repeat eleven times a minute; say it once a minute.
+  def log_held(msg)
+    last = @state["logged"][msg]
+    return if last && @now - last.to_f < 60
+
+    @state["logged"][msg] = @now
+    log msg
+  end
+
+  def over_budget?
+    return false if Process.clock_gettime(Process::CLOCK_MONOTONIC) - STARTED < BUDGET
+
+    log_held "this pass has run #{BUDGET.round}s; the rest waits for the next one"
+    true
+  end
+
+  def key(section, path)
+    "#{section}\t#{path}"
+  end
+
+  def drop(entry)
+    @entries.delete(key(entry["section"], entry["path"]))
+  end
+
+  # A leftover intake file comes from a pass killed between reading and deleting; a
+  # refresh_draining_<section> file is the old video_sorter.sh's, mid-drain at the
+  # moment this script replaced it. Both are adopted before the pending file.
+  def intake
+    @cfg["sections"].each_key do |section|
+      pending = File.join(@dir, "refresh_pending_#{section}")
+      taking = File.join(@dir, "refresh_intake_#{section}")
+      draining = File.join(@dir, "refresh_draining_#{section}")
+      absorb(section, taking)
+      absorb(section, draining)
+      next unless File.exist?(pending)
+
+      begin
+        File.rename(pending, taking)
+      rescue SystemCallError
+        next
+      end
+      absorb(section, taking)
+    end
+  end
+
+  def absorb(section, file)
+    return unless File.file?(file)
+
+    File.read(file).force_encoding("UTF-8").scrub.each_line do |line|
+      path = line.chomp
+      next if path.empty? || @entries.key?(key(section, path))
+
+      @entries[key(section, path)] = { "section" => section, "path" => path, "queued_at" => @now,
+                                       "size" => nil, "size_since" => nil, "listed_at" => nil,
+                                       "first_request_at" => nil, "last_request_at" => nil, "requests" => 0 }
+    end
+    save
+    File.delete(file)
+  end
+
+  def drop_stale
+    @entries.values.each do |e|
+      next if e["first_request_at"] || @now - e["queued_at"].to_f < UNREQUESTED_MAX_AGE
+
+      log "NOT INDEXED: #{e['path']} could not be handed to Plex for a day; dropped, left to Plex's own scan"
+      event("not_indexed", e)
+      drop(e)
+      @failed = true
+      save
+    end
+  end
+
+  # --- readiness (local files only) ---
+
+  def check_readiness
+    @entries.values.each do |e|
+      next if e["listed_at"]
+
+      top = (@cfg["sections"][e["section"]] || {})["top"].to_s
+      if !top.empty? && strip_slash(File.dirname(e["path"])) == top
+        log "#{e['path']} sits directly in the library's top folder; asking for it would scan the whole library, so it is left to Plex's own scan"
+        event("not_requested", e)
+        drop(e)
+        save
+        next
+      end
+      next unless size_settled?(e) && listed_cleanly?(e["path"], top)
+
+      e["listed_at"] = @now
+      event("listed", e)
+      save
+    end
+  end
+
+  # True when the size is not zero and was already this size on an earlier call at
+  # least REFRESH_SETTLE ago. The call that first sees a size never passes it.
+  def size_settled?(entry)
+    size = File.size?(entry["path"])
+    if size != entry["size"]
+      entry["size"] = size
+      entry["size_since"] = @now
+      save
+      return false
+    end
+    return false if size.nil? || entry["size_since"].nil?
+
+    seen_for = @now - entry["size_since"].to_f
+    seen_for > 0 && seen_for >= @cfg["settle"]
+  end
+
+  # True when the folder lists with no repeated names and includes the name
+  # (case-insensitive, as the SMB share is). A file hidden by the SMB fault still
+  # opens by path, so only a listing shows it.
+  def dir_lists?(dir, name)
+    out, ok = capture(["ls", "-f", dir])
+    names = out.force_encoding("UTF-8").scrub.each_line.map { |l| nfc(l.chomp) }
+    unless ok && !names.empty?
+      log_held "#{dir} could not be listed; held back"
+      return false
+    end
+    if names.uniq.length != names.length
+      log_held "#{dir} lists repeated names (SMB fault); held back"
+      return false
+    end
+    unless names.any? { |n| n.downcase == nfc(name).downcase }
+      log_held "#{name} not in the #{dir} listing yet; held back"
+      return false
+    end
+    true
+  end
+
+  # The file's own folder lists it cleanly, and so does the library's top folder
+  # (New Movies / TV Shows), which is the big one the fault has hit.
+  def listed_cleanly?(file, top)
+    return false unless dir_lists?(File.dirname(file), File.basename(file))
+    return true if top.empty? || !file.start_with?(top + "/")
+
+    dir_lists?(top, file[(top.length + 1)..-1].split("/").first)
+  end
+
+  # --- Plex ---
+
+  def talk_to_plex
+    unless @plex.token?
+      log_held "no PLEX_TOKEN (missing #{@cfg['CONFIG_FILE']}?); #{@entries.length} file(s) wait"
+      @failed = true
+      return
+    end
+    return if over_budget?
+
+    sections = @plex.sections
+    return plex_down unless sections
+
+    plex_back
+    read_back(sections) && request_scans(sections)
+  end
+
+  # Plex not answering is not the file's fault: entries stay, and the time Plex was
+  # away is not counted against a file that was already asked for.
+  def plex_down
+    @state["plex_down_since"] ||= @now
+    log_held "Plex did not answer; #{@entries.length} file(s) stay queued"
+    @failed = true
+    save
+    false
+  end
+
+  def plex_back
+    since = @state.delete("plex_down_since") or return
+    away = @now - since.to_f
+    return unless away > 0
+
+    @entries.each_value do |e|
+      next unless e["first_request_at"] && e["first_request_at"].to_f <= since.to_f
+
+      e["first_request_at"] = e["first_request_at"].to_f + away
+      e["last_request_at"] = e["last_request_at"].to_f + away
+    end
+    save
+  end
+
+  def read_back(sections)
+    @entries.values.each do |e|
+      next unless e["first_request_at"]
+      return false if over_budget?
+
+      found = @plex.has_file(e["section"], sections.dig(e["section"], :type), e["path"])
+      return plex_down if found.nil?
+
+      if found[0]
+        log "indexed #{e['path']} (#{(@now - e['first_request_at'].to_f).round}s after the first request, #{e['requests']} request(s))"
+        event("indexed", e)
+        drop(e)
+      elsif @now - e["first_request_at"].to_f >= GIVE_UP_AFTER
+        log "NOT INDEXED: #{e['path']} after #{e['requests']} request(s) in #{GIVE_UP_AFTER / 60} minutes; dropped, left to Plex's own scan"
+        event("not_indexed", e)
+        drop(e)
+        @failed = true
+      end
+      save
+    end
+    true
+  end
+
+  def retry_due?(entry)
+    after = RETRY_AFTER[entry["requests"].to_i - 1]
+    !after.nil? && @now - entry["first_request_at"].to_f >= after
+  end
+
+  def request_scans(sections)
+    asked = {} # one request per library per pass: after it, that library is scanning
+    listed = @entries.values.select { |e| e["listed_at"] }
+    listed.group_by { |e| [e["section"], File.dirname(e["path"])] }.each do |(section, folder), group|
+      due = group.select { |e| e["first_request_at"].nil? || retry_due?(e) }
+      next if due.empty?
+      # One outstanding request per folder: while a file here is still waiting on a
+      # request that is not yet due again, nothing more is asked for this folder.
+      next if group.length > due.length
+
+      info = sections[section]
+      if info.nil?
+        log_held "Plex has no library #{section}; #{due.length} file(s) for it wait (check REFRESH_SECTIONS)"
+        @failed = true
+        next
+      end
+      unless inside_library?(folder, info[:locations])
+        due.each do |e|
+          log "#{e['path']} is not inside a folder of Plex library #{section}; asking for it could scan the whole library, so it is dropped"
+          event("not_requested", e)
+          drop(e)
+        end
+        @failed = true
+        save
+        next
+      end
+      if info[:scanning]
+        log_held "library #{section} is scanning; #{folder} waits"
+        next
+      end
+      next if asked[section]
+      return false if over_budget?
+
+      unless @plex.scan_folder(section, folder)
+        plex_down
+        return false
+      end
+      asked[section] = true
+      due.each do |e|
+        e["first_request_at"] ||= @now
+        e["last_request_at"] = @now
+        e["requests"] = e["requests"].to_i + 1
+        event("refresh_requested", e)
+      end
+      log "asked for a scan of #{folder} (library #{section}, #{due.length} file(s), request #{due.map { |e| e['requests'] }.max})"
+      save
+    end
+    true
+  end
+end
+
+# --- --check: gates 1 and 2 -------------------------------------------------------
+
+class Check
+  LOG_TIME = "%b %d, %Y %H:%M:%S.%L".freeze
+
+  def initialize(cfg)
+    @cfg = cfg
+    @plex = Plex.new(cfg)
+    @log_dir = ENV["PLEX_LOG_DIR"] || File.expand_path("~/Library/Logs/Plex Media Server")
+    @wait = (ENV["PLEX_REFRESH_CHECK_WAIT"] || 10).to_f # how long a scan may take to show up
+    # "Unchanged" for the folder gate 1 scans and the files gate 2 looks up. Only the
+    # tests shorten it (a fixture's change time cannot be set back).
+    @min_age = (ENV["PLEX_REFRESH_CHECK_MIN_AGE"] || 86_400).to_f
+    @rows = []
+  end
+
+  def run
+    unless @plex.token?
+      report("gate-1", "no sample", "no PLEX_TOKEN in #{@cfg['CONFIG_FILE']}")
+      report("gate-2", "no sample", "no PLEX_TOKEN in #{@cfg['CONFIG_FILE']}")
+      return finish
+    end
+    sections = @plex.sections
+    if sections.nil?
+      report("gate-1", "no sample", "Plex did not answer")
+      report("gate-2", "no sample", "Plex did not answer")
+      return finish
+    end
+    movie = old_movie
+    gate1(sections, movie)
+    gate2(sections, movie)
+    finish
+  end
+
+  private
+
+  def report(gate, result, detail, extra = {})
+    puts "#{gate}: #{result == 'pass' ? 'PASS' : result == 'fail' ? 'FAIL' : result}  #{detail}"
+    @rows << { "time" => iso(Time.now.to_f), "gate" => gate, "result" => result, "detail" => detail,
+               "run" => ENV["PLEX_REFRESH_FIXTURE"] ? "fixture" : "live" }.merge(extra)
+  end
+
+  def finish
+    FileUtils.mkdir_p(@cfg["STATE_DIR"])
+    File.open(File.join(@cfg["STATE_DIR"], "gates.jsonl"), "a") do |f|
+      @rows.each { |row| f.syswrite(JSON.generate(row) + "\n") }
+    end
+    @rows.all? { |r| r["result"] == "pass" } ? 0 : 1
+  end
+
+  def children(dir)
+    Dir.children(dir).reject { |n| n.start_with?(".") }.sort
+  rescue SystemCallError
+    []
+  end
+
+  def untouched_for_a_day?(path)
+    st = File.stat(path)
+    [st.mtime, st.ctime].max < Time.now - @min_age
+  rescue SystemCallError
+    false
+  end
+
+  # [folder, video file]: the first movie folder in which nothing has changed for a day.
+  def old_movie
+    top = strip_slash(@cfg["MOVIE_DESTINATION"].to_s)
+    children(top).each do |name|
+      folder = File.join(top, name)
+      next unless File.directory?(folder) && untouched_for_a_day?(folder)
+
+      inside = children(folder).map { |n| File.join(folder, n) }
+      video = inside.find { |f| f =~ VIDEO && File.file?(f) }
+      return [folder, video] if video && inside.all? { |f| untouched_for_a_day?(f) }
+    end
+    nil
+  end
+
+  def old_episode
+    top = strip_slash(@cfg["TV_DESTINATION"].to_s)
+    children(top).each do |show|
+      children(File.join(top, show)).each do |season|
+        dir = File.join(top, show, season)
+        next unless File.directory?(dir)
+
+        file = children(dir).map { |n| File.join(dir, n) }.find { |f| f =~ VIDEO && File.file?(f) && untouched_for_a_day?(f) }
+        return file if file
+      end
+    end
+    nil
+  end
+
+  def scanning?(section)
+    @plex.sections&.dig(section, :scanning)
+  end
+
+  # Gate 1: one scan request for an unchanged movie folder. Passes only when the
+  # library's item count is the same afterwards AND Plex's own log shows the request
+  # arriving with that folder and no folder of this library outside it being scanned.
+  def gate1(sections, movie)
+    section = @cfg["PLEX_MOVIE_SECTION"]
+    info = sections[section]
+    return report("gate-1", "no sample", "Plex has no library #{section}") unless info
+    return report("gate-1", "no sample", "no movie folder unchanged for a day under #{@cfg['MOVIE_DESTINATION']}") unless movie
+
+    folder = movie[0]
+    facts = { "section" => section, "folder" => folder }
+    unless inside_library?(folder, info[:locations])
+      return report("gate-1", "no sample", "#{folder} is not inside a folder of Plex library #{section}", facts)
+    end
+
+    waited = 0
+    while scanning?(section) && waited < 60
+      sleep 2
+      waited += 2
+    end
+    return report("gate-1", "no sample", "library #{section} was scanning for a minute before the request; run again later", facts) if scanning?(section)
+
+    before = @plex.count(section, info[:type])
+    return report("gate-1", "no sample", "Plex did not give an item count", facts) if before.nil?
+
+    asked_at = Time.now
+    return report("gate-1", "no sample", "Plex did not take the scan request", facts) unless @plex.scan_folder(section, folder)
+
+    ended_at = wait_for_scan(section)
+    after = @plex.count(section, info[:type])
+    sleep [@wait, 2].min # let Plex finish writing its log
+    seen = read_log(section, folder, info[:locations], asked_at - 1, Time.now + 1)
+    facts.merge!("count_before" => before, "count_after" => after, "requested" => iso(asked_at.to_f),
+                 "scan_ended" => ended_at && iso(ended_at.to_f), "log" => seen.reject { |k, _| k == :outside_paths })
+    counts = "library #{section} count #{before} -> #{after.inspect}; scan lines inside the folder #{seen[:inside]}, " \
+             "outside it #{seen[:outside]}; requested #{iso(asked_at.to_f)}, " \
+             "scan ended #{ended_at ? iso(ended_at.to_f) : 'not seen'}; folder: #{folder}"
+    seen[:outside_paths].first(5).each { |p| puts "         scanned outside the folder: #{p}" }
+
+    if ended_at.nil?
+      report("gate-1", "no sample", "the scan was still running after 2 minutes. #{counts}", facts)
+    elsif seen[:other_whole_scan]
+      report("gate-1", "no sample", "something else asked for a whole scan of library #{section} during the check; run again. #{counts}", facts)
+    elsif after != before
+      report("gate-1", "fail", "the item count changed. #{counts}", facts)
+    elsif seen[:path_dropped]
+      report("gate-1", "fail", "Plex's log shows the request without its folder (a whole-library scan). #{counts}", facts)
+    elsif seen[:outside] > 0
+      report("gate-1", "fail", "Plex scanned outside the folder. #{counts}", facts)
+    elsif !seen[:request_confirmed] || seen[:inside].zero?
+      report("gate-1", "count unchanged, log not confirmed", "Plex's log has no line this check recognises for the request or its scan; not a pass. #{counts}", facts)
+    else
+      report("gate-1", "pass", counts, facts)
+    end
+  end
+
+  # The time the scan was seen to end: the library was seen scanning and then not,
+  # or it never showed as scanning within the wait (a one-folder scan can be that
+  # quick). nil when it is still scanning after two minutes.
+  def wait_for_scan(section)
+    started = Time.now
+    seen_scanning = false
+    loop do
+      state = scanning?(section)
+      seen_scanning ||= state
+      elapsed = Time.now - started
+      return Time.now if !state && (seen_scanning || elapsed >= @wait)
+      return nil if elapsed > 120
+
+      sleep [@wait, 1].min
+    end
+  end
+
+  # What Plex's server log says between two local times. Line shapes, from this
+  # server's log on 2026-12-27 (version 1.43.6):
+  #   Request: [..] GET /library/sections/1/refresh... (4 live) #632f8b ...
+  #   [Req#632f8b] Library Updater: Requested that section 1 be updated, force=0, subdir=<folder> iTunes=0
+  #   Scanner: Processing directory <path> (parent: no)
+  #     * Scanning <path>
+  # A whole-library scan has an empty subdir=. No scan of one folder had ever been
+  # logged here when this was written, so anything unexpected is "not confirmed".
+  def read_log(section, folder, locations, from, to)
+    seen = { request_confirmed: false, path_dropped: false, other_whole_scan: false,
+             inside: 0, outside: 0, outside_paths: [] }
+    ours = []
+    whole = []
+    wanted = nfc(folder)
+    log_lines(from, to).each do |line|
+      if (m = line.match(%r{Request: .* GET /library/sections/#{Regexp.escape(section)}/refresh(\S*) .*#(\h+)}))
+        (m[1].include?("path=") ? ours : whole) << m[2]
+      elsif (m = line.match(/\[Req#(\h+)\] Library Updater: Requested that section #{Regexp.escape(section)} be updated.*subdir=(.*) iTunes=/))
+        subdir = strip_slash(nfc(m[2].strip))
+        if whole.include?(m[1])
+          seen[:other_whole_scan] = true
+        elsif ours.include?(m[1])
+          if subdir.empty?
+            seen[:path_dropped] = true
+          elsif subdir == wanted || wanted.end_with?("/" + subdir)
+            seen[:request_confirmed] = true
+          end
+        end
+      elsif (m = line.match(/(?:Scanner: Processing directory |\* Scanning )(.*?)(?: \(parent: \w+\))?\s*\z/))
+        path = strip_slash(nfc(m[1]))
+        if path == wanted || path.start_with?(wanted + "/")
+          seen[:inside] += 1
+        elsif locations.any? { |loc| path == loc || path.start_with?(loc + "/") }
+          seen[:outside] += 1
+          seen[:outside_paths] << path unless seen[:outside_paths].include?(path)
+        end
+      end
+    end
+    seen
+  end
+
+  def log_lines(from, to)
+    files = Dir.glob(File.join(@log_dir.gsub(/[\[\]{}*?\\]/) { |c| "\\" + c }, "Plex Media Server*.log"))
+    files = files.select { |f| File.basename(f) =~ /\APlex Media Server(\.\d+)?\.log\z/ && File.mtime(f) >= from - 5 }
+    lines = []
+    files.sort_by { |f| File.mtime(f) }.each do |file|
+      File.foreach(file, encoding: "BINARY") do |raw|
+        line = raw.force_encoding("UTF-8").scrub
+        at = begin
+          Time.strptime(line[0, 25], LOG_TIME)
+        rescue ArgumentError
+          next
+        end
+        lines << line.chomp if at >= from && at <= to
+      end
+    end
+    lines
+  rescue SystemCallError
+    []
+  end
+
+  # Gate 2: the lookup the drain uses for its readback, on one film and one episode
+  # that have been on disk for more than a day.
+  def gate2(sections, movie)
+    wanted = [["movie", @cfg["PLEX_MOVIE_SECTION"], movie && movie[1]], ["episode", @cfg["PLEX_TV_SECTION"], old_episode]]
+    results = wanted.map do |kind, section, file|
+      next [kind, "no sample", "no #{kind} file more than a day old found", nil] if file.nil?
+      next [kind, "no sample", "Plex has no library #{section}", file] unless sections[section]
+
+      found = @plex.has_file(section, sections[section][:type], file)
+      next [kind, "no sample", "Plex did not answer", file] if found.nil?
+
+      [kind, found[0] ? "pass" : "fail", "#{kind} #{found[0] ? 'found' : 'NOT found'} by path (Plex returned #{found[1]} item(s)): #{file}", file]
+    end
+    result = if results.all? { |r| r[1] == "pass" } then "pass"
+             elsif results.any? { |r| r[1] == "fail" } then "fail"
+             else "no sample"
+             end
+    report("gate-2", result, results.map { |r| r[2] }.join("; "),
+           "movie_file" => results[0][3], "movie" => results[0][1], "episode_file" => results[1][3], "episode" => results[1][1])
+  end
+end
+
+# --- main -------------------------------------------------------------------------
+
+case ARGV
+when []
+  exit Pass.new(load_config).run
+when ["--check"]
+  exit Check.new(load_config).run
+else
+  warn "usage: plex_refresh            one pass over the refresh queue\n" \
+       "       plex_refresh --check    gates 1 and 2 against the live Plex (run by hand)"
+  exit 2
+end

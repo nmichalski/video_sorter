@@ -1,8 +1,8 @@
 # video_sorter
 
 Auto-sorts Movies & TV Shows from qBittorrent's `completed_downloads` folder into the Plex
-`TV Shows` and `New Movies` folders, then triggers a Plex library refresh once the copy
-shows up cleanly in the folder listing.
+`TV Shows` and `New Movies` folders, then has Plex scan just the new file's folder once the
+copy has settled and shows up cleanly in the folder listing.
 
 TV Shows are sorted into folders by Title and then Season, detected from an `SxxEyy` tag.
 Year-based seasons (e.g. `S1952E08`) are supported.
@@ -12,6 +12,8 @@ Year-based seasons (e.g. `S1952E08`) are supported.
 | Script | Status |
 |---|---|
 | `video_sorter.sh` | **Active.** Run by cron every minute. |
+| `plex_refresh` | **Active.** Tells Plex about new files, one folder at a time. Run by `video_sorter.sh` at the end of each run and by `~/Code/arr-stack/bin/arr-import-watch` every 5 seconds. |
+| `config.sh` | Settings shared by the two above; loads `config.local.sh`. |
 | `dot_file_cleanup.sh` | **Active.** Run by cron every minute; removes stale dot-file markers. |
 | `video_sorter.rb`, `dot_file_cleanup.rb` | **Defunct.** Superseded by the `.sh` versions; kept for reference only. |
 
@@ -30,8 +32,12 @@ crontab:
 ## Tests
 
 ```sh
-tests/test_video_sorter.sh   # runs the real script against throwaway temp folders
+tests/test_video_sorter.sh   # runs the real scripts against throwaway temp folders
 ```
+
+Plex in the tests is a stub (`tests/stub_plex_curl`, put on the `PATH` as `curl`), and a clock
+override (`PLEX_REFRESH_NOW`) stands in for waiting. They show what the scripts do, not how the
+real Plex behaves; `plex_refresh --check` below is for that.
 
 ## Notes
 
@@ -42,23 +48,102 @@ tests/test_video_sorter.sh   # runs the real script against throwaway temp folde
 - After **every** video in an item is copied, a dot file (`.<name>`) is created next to it in `completed_downloads`;
   that item is never processed again while the dot file exists. If any copy fails, no dot file is
   made and the next run retries the item, skipping files already on the NAS at the same size.
-- Plex is **not** refreshed the moment a copy finishes. Each copied file is queued in
-  `~/.local/state/video_sorter/refresh_pending_<section>`, and a later run refreshes that library
-  once the last copy is `REFRESH_DELAY` old (default 3 min) **and** every queued file's folder lists
-  cleanly: no repeated names, and the new file present. Otherwise the refresh waits for the next run
-  (it logs "refresh held back"). A failed refresh is retried. Why: on 2026-11-27 and 11-28 a refresh
-  fired one second after a copy into `New Movies`. Plex's scan then got a looping SMB listing (the
-  first 500 names repeated 16 times) and dropped the movies it couldn't see, because Plex's
-  "empty trash automatically" is on. See `automount_nas_shares`' `nas-listing-watch`.
-- Other jobs can use the same queue: append one host path per line to
-  `refresh_pending_<section>` (`~/Code/arr-stack/bin/arr-import-watch` does this for what
-  Radarr and Sonarr import). This script stays the only thing that refreshes Plex. The queue
-  file is renamed before it is read, so a line appended at that moment is never lost; if one
-  arrives while the queue is being checked, the refresh waits (a copy has just finished) and
-  everything stays queued. More libraries can be drained by listing them in `config.local.sh`:
+- Plex is **not** told the moment a copy finishes. Each copied file is queued in
+  `~/.local/state/video_sorter/refresh_pending_<section>`; `plex_refresh` does the rest. Why: on
+  2026-11-27 and 11-28 a refresh fired one second after a copy into `New Movies`. Plex's scan then
+  got a looping SMB listing (the first 500 names repeated 16 times) and dropped the movies it
+  couldn't see, because Plex's "empty trash automatically" is on. See `automount_nas_shares`'
+  `nas-listing-watch`.
+- Other jobs use the same queue: append one host path per line to `refresh_pending_<section>`
+  (`~/Code/arr-stack/bin/arr-import-watch` does this for what Radarr and Sonarr import, and
+  `bin/books-file-audiobooks` for section 17). `plex_refresh` stays the only thing that asks Plex
+  to scan. More libraries are drained by listing them in `config.local.sh`:
   `EXTRA_REFRESH_SECTIONS=("17|audiobooks|/Volumes/Media/Audiobooks")` (section id, name, top folder).
 - Each movie is copied into its own `Title (Year)` folder in New Movies (title = the name up to the
   last year before the first release tag, e.g. `Blade Runner 2049 (2017)`; an existing folder is reused
   whatever its case). That keeps New Movies under 500 entries, the size the macOS SMB listing fault has
   needed. TV episodes still go to `Show/Season NN`.
 - Files with the word "sample" in their path, or under 10MB, are skipped as samples.
+
+## plex_refresh
+
+Run with no arguments it makes one pass over the queue and returns in a few seconds. It never
+sleeps and never waits for Plex: whatever is not ready or not indexed yet is picked up by the next
+pass. The contract with the arr-stack watcher is in `~/Code/arr-stack/README.md`, "Import to Plex
+to Seerr".
+
+What a pass does:
+
+1. **Lock.** A call that finds the lock held exits 0 and asks Plex nothing (it has two callers).
+2. **Intake.** Each `refresh_pending_<section>` is renamed, merged into `refresh_state.json`
+   (written by temp file and rename) and removed. The same path queued twice is one entry. A
+   pending or `refresh_draining_<section>` file left by the old script is taken in the same way.
+3. **Ready?** A file is ready when its size is not zero and is the size seen on an earlier call at
+   least `REFRESH_SETTLE` seconds before (default 180), and its own folder and the library's top
+   folder list it with no repeated names ("held back" in the log otherwise).
+4. **Scan.** `refresh?path=<the file's folder>`. One outstanding request per folder, none while
+   Plex reports that library scanning, one request per library per pass. **There is no
+   whole-library request anywhere in the code.** A file sitting directly in a library's top
+   folder, or outside the folders Plex has for that library, is not asked for (asking would scan
+   everything): it is logged, gets a `not_requested` event and is left to Plex's own scan.
+5. **Readback.** A lookup by file path. Only an item whose file is the queued path counts, so an
+   upgrade is not "done" from the old file.
+6. **Retries.** Asked again 1, 3 and 7 minutes after the first request. At 10 minutes it logs
+   `NOT INDEXED`, drops the file and exits 1 for that pass. A file that could not even be asked
+   for within a day (never ready, never listed) is dropped the same way.
+7. **Plex down.** Files stay, the pass exits 1, and the time Plex was away is not counted.
+
+Each curl call is capped at 5 seconds and a pass starts no new Plex call after about 12 seconds.
+State is saved after every step, so a pass that is killed resumes on the next call. The token is
+read from the config through a pipe and given to curl on stdin; it is never an argument or a log
+line. `video_sorter.sh` exits with `plex_refresh`'s exit code, so a failed pass shows on the
+status page for that minute.
+
+Files in `~/.local/state/video_sorter/`:
+
+| File | What |
+|---|---|
+| `refresh_pending_<section>` | the queue: one host path per line, appended by anyone |
+| `refresh_state.json` | files under way: sizes seen, when listed, when asked |
+| `refresh_events.tsv` | `<UTC time><TAB><event><TAB><section><TAB><path as queued>`; events `listed`, `refresh_requested` (one per request, so retries show), `indexed`, `not_indexed`, `not_requested` |
+| `gates.jsonl` | results of `plex_refresh --check` |
+
+### Settings
+
+In `config.local.sh` (see `config.local.sh.example`):
+
+- `REFRESH_SETTLE` — seconds a file's size must stay the same before Plex is asked. Default 180.
+  `REFRESH_SETTLE=15` is what brings import-to-Plex under a minute; set it only after gate 1 below
+  has passed. `REFRESH_DELAY` is gone and is ignored if still set.
+
+### Checking the live Plex: `plex_refresh --check`
+
+Run by hand; nothing else runs it. It reads the token itself, prints only PASS, FAIL or
+"no sample" with counts and UTC times, appends the same rows to
+`~/.local/state/video_sorter/gates.jsonl`, and touches neither the queue nor the events file.
+
+```sh
+VIDEO_SORTER_CONFIG=~/Code/video_sorter/config.local.sh ./plex_refresh --check
+```
+
+- **Gate 1** picks the first movie folder in which nothing has changed for a day, reads the
+  library's item count, sends one `refresh?path=` for that folder, waits for the scan to end and
+  reads the count again. Then it reads `~/Library/Logs/Plex Media Server/Plex Media Server*.log`
+  for the request and for scan lines since it. PASS needs the same count **and** the log showing
+  the request arriving with that folder and no folder of that library outside it scanned. An
+  unchanged count with nothing recognisable in the log is "count unchanged, log not confirmed",
+  which is not a pass. A whole-library scan that something else asked for during the check is
+  "no sample": run it again.
+- **Gate 2** looks up one film file and one episode file, each more than a day old, by path: the
+  same lookup the readback uses. If it fails, nothing would ever count as indexed.
+
+It exits 0 only when both pass. Plex's log had never recorded a one-folder scan on this server
+when the log reading was written (every earlier refresh was whole-library), so the line shapes it
+expects for one are an inference from the whole-library lines; anything else lands on
+"not confirmed" rather than on a pass.
+
+### Rollback
+
+`REFRESH_SETTLE=180` in `config.local.sh` restores the long wait without touching code. A full
+rollback is reverting the merge; the queue format (`refresh_pending_<section>`) is unchanged, but
+files held in `refresh_state.json` at that moment are not re-queued and would need Plex's own scan.
