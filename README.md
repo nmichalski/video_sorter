@@ -42,7 +42,7 @@ real Plex behaves; `plex_refresh --check` below is for that.
 ## Notes
 
 - Video files are **copied**, not moved, so the torrent can keep seeding.
-- A download is left alone until nothing in it has changed for `SETTLE_SECONDS` (default 2 min),
+- A download is left alone until nothing in it has changed for `SETTLE_SECONDS` (default 30 seconds),
   so a multi-file download that qBittorrent is still moving in is never half-copied.
   "Changed" means ctime, which a move updates even though it keeps the file's old mtime.
 - After **every** video in an item is copied, a dot file (`.<name>`) is created next to it in `completed_downloads`;
@@ -115,6 +115,21 @@ In `config.local.sh` (see `config.local.sh.example`):
 - `REFRESH_SETTLE` — seconds a file's size must stay the same before Plex is asked. Default 180.
   `REFRESH_SETTLE=15` is what brings import-to-Plex under a minute; set it only after gate 1 below
   has passed. `REFRESH_DELAY` is gone and is ignored if still set.
+- `SETTLE_SECONDS` — the download cooldown: seconds nothing in a `completed_downloads` item may
+  have changed before `video_sorter.sh` picks it up. Default 30, in `config.sh`. The value used
+  is, highest first: a `SETTLE_SECONDS=` line in `config.local.sh`, `SETTLE_SECONDS` in the
+  environment of the run (the crontab, say), the default in `config.sh`. `config.sh` is read on
+  every run, so a change needs no restart. An item that changed 29 seconds ago is skipped; at
+  exactly 30 it is picked up.
+
+  This is not a 30-second end-to-end figure. Cron runs the sorter once a minute, so pickup
+  starts about 30 to 90 seconds after the last change; the copy itself and the wait in
+  `plex_refresh` (`REFRESH_SETTLE`) come after that.
+
+  The cost of a short cooldown: the only guards against an unfinished download are the
+  `completed_downloads` path, the video extensions and this quiet time. If qBittorrent pauses
+  30 seconds or more between moving the files of one download in, the folder can be copied and
+  marked early, and the files that arrive later are not copied until its dot file is removed.
 
 ### Checking the live Plex: `plex_refresh --check`
 
@@ -147,3 +162,9 @@ expects for one are an inference from the whole-library lines; anything else lan
 `REFRESH_SETTLE=180` in `config.local.sh` restores the long wait without touching code. A full
 rollback is reverting the merge; the queue format (`refresh_pending_<section>`) is unchanged, but
 files held in `refresh_state.json` at that moment are not re-queued and would need Plex's own scan.
+
+The download cooldown was 120 seconds up to revision `7ac1b50`. To go back, first check that
+`config.sh` still reads `: "${SETTLE_SECONDS:=30}"` (if it does not, something else has changed
+it since; stop and look). Then either add `SETTLE_SECONDS=120` to `config.local.sh`, which needs
+no code change and takes effect on the next cron run, or revert the commit that changed that
+line. `REFRESH_SETTLE` is a separate setting and is not part of this.
