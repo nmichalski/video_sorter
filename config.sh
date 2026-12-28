@@ -14,7 +14,9 @@ MIN_SIZE_BYTES=$((10 * 1024 * 1024))  # 10MB — skip tiny clips (short cartoons
 # A download is only processed once nothing in it has changed for this long.
 # qBittorrent moves finished files into ORIGIN_DIR one by one; a move keeps the
 # old mtime but updates ctime (and the folder's ctime), so ctime is what we watch.
-: "${SETTLE_SECONDS:=120}"
+# 30 since 2026-12-28 (was 120). With the one-minute cron that is pickup about 30 to
+# 90 seconds after the last change. A SETTLE_SECONDS in config.local.sh wins over this.
+: "${SETTLE_SECONDS:=30}"
 : "${PIDFILE:=/tmp/video_sorter.pid}"
 # Plex is asked to scan a new file's folder only once the file's size has stayed the
 # same for this long and its folder lists cleanly. On 2026-11-27 and 11-28 a refresh
