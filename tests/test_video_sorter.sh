@@ -36,6 +36,13 @@ if [ "\$1" = "-f" ] && grep -qxF "\$2" "$T/looping"; then
 fi
 exec /bin/ls "\$@"
 EOF
+  # date +%s answers from $T/now_epoch once a test has written one (see "aged");
+  # every other call, and every call before that, is the real date.
+  cat > "$T/bin/date" <<EOF
+#!/bin/sh
+if [ "\$1" = "+%s" ] && [ -s "$T/now_epoch" ]; then cat "$T/now_epoch"; exit 0; fi
+exec /bin/date "\$@"
+EOF
   chmod +x "$T/bin/"*
   echo 'PLEX_TOKEN="test-token"' > "$T/config.sh"
   NOW=1000000
@@ -220,6 +227,167 @@ make_video "$T/downloads/Shrek The Third 2007 BluRay 10Bit 1080p.mkv"
 run_sorter 0
 check "copied into the existing folder" test -e "$T/movies/Shrek the Third (2007)/Shrek The Third 2007 BluRay 10Bit 1080p.mkv"
 check "no second folder" test "$(ls "$T/movies" | wc -l | tr -d ' ')" = 1
+teardown
+
+# --- the download cooldown (SETTLE_SECONDS) on its tracked default ---
+#
+# These run the sorter with SETTLE_SECONDS unset, so the default in config.sh is what
+# is tested. A "date" stub answers +%s from $T/now_epoch, so an entry's age is exact
+# and nothing sleeps. Fixture checks: they time nothing on the real machine.
+
+newest_change() {  # the same reading the sorter takes: newest ctime in the entry
+  find "$1" -exec stat -f %c {} + 2>/dev/null | sort -n | tail -1
+}
+aged() {  # aged <entry> <seconds>: "now" is that long after the entry last changed
+  echo $(( $(newest_change "$1") + $2 )) > "$T/now_epoch"
+}
+run_sorter_default() {
+  env -u SETTLE_SECONDS PATH="$T/bin:$PATH" \
+  ORIGIN_DIR="$T/downloads" TV_DESTINATION="$T/tv" MOVIE_DESTINATION="$T/movies" \
+  PIDFILE="$T/sorter.pid" VIDEO_SORTER_CONFIG="$T/config.sh" \
+  REFRESH_SETTLE="${SETTLE:-180}" STATE_DIR="$T/state" PLEX_REFRESH_NOW="$NOW" PLEX_REFRESH_FIXTURE=1 \
+    "$SCRIPT" >> "$T/run.log" 2>&1
+  status=$?
+}
+nothing_copied() { test -z "$(find "$T/movies" "$T/tv" -type f)"; }
+no_markers() { test -z "$(find "$T/downloads" "$T/incomplete" -maxdepth 1 -name '.?*' 2>/dev/null)"; }
+
+echo "default cooldown: a download that changed 29 seconds ago is left alone"
+setup
+make_video "$T/downloads/Quiet Film 2020.mkv"
+aged "$T/downloads/Quiet Film 2020.mkv" 29
+run_sorter_default
+check "not copied at 29s" nothing_copied
+check "not marked at 29s" test ! -e "$T/downloads/.Quiet Film 2020.mkv"
+teardown
+
+echo "default cooldown: exactly 30 seconds after the last change it is picked up"
+setup
+make_video "$T/downloads/Quiet Film 2020.mkv"
+aged "$T/downloads/Quiet Film 2020.mkv" 30
+run_sorter_default
+check "copied at exactly 30s" test -e "$T/movies/Quiet Film (2020)/Quiet Film 2020.mkv"
+check "marked at exactly 30s" test -e "$T/downloads/.Quiet Film 2020.mkv"
+teardown
+
+echo "default cooldown: 31 seconds after the last change it is picked up"
+setup
+make_video "$T/downloads/Quiet Pack/Quiet Film 2020.mkv"
+aged "$T/downloads/Quiet Pack" 31
+run_sorter_default
+check "copied at 31s" test -e "$T/movies/Quiet Film (2020)/Quiet Film 2020.mkv"
+check "marked at 31s" test -e "$T/downloads/.Quiet Pack"
+teardown
+
+echo "default cooldown: a folder that had settled and then changed is held back whole"
+setup
+make_video "$T/downloads/Show S01/Show S01E01.mkv"
+before=$(newest_change "$T/downloads/Show S01")
+sleep 2                                               # so the change below has a later ctime
+make_video "$T/downloads/Show S01/Show S01E02.mkv"    # a second file arrives
+after=$(newest_change "$T/downloads/Show S01")
+check "the change moved the folder's newest ctime" test "$after" -gt "$before"
+echo $((before + 31)) > "$T/now_epoch"                # E01 alone has been quiet for 31s
+run_sorter_default
+check "nothing copied: the cooldown counts from the newest change" nothing_copied
+check "folder not marked" test ! -e "$T/downloads/.Show S01"
+aged "$T/downloads/Show S01" 30
+run_sorter_default
+check "both episodes copied 30s after the last change" \
+  test -e "$T/tv/Show/Season 01/Show S01E01.mkv" -a -e "$T/tv/Show/Season 01/Show S01E02.mkv"
+check "folder marked" test -e "$T/downloads/.Show S01"
+teardown
+
+echo "default cooldown: partial files (.!qB, .part) are never copied or marked, however old"
+setup
+make_video "$T/downloads/Partial Film 2021.mkv.!qB"
+make_video "$T/downloads/Other Film 2022.mkv.part"
+make_video "$T/downloads/Partial Pack/Third Film 2023.mkv.!qB"
+aged "$T/downloads" 1000
+run_sorter_default
+check "nothing copied" nothing_copied
+check "nothing marked" no_markers
+teardown
+
+echo "default cooldown: a finished video beside a partial still being written is held back"
+setup
+make_video "$T/downloads/Mixed Pack/Done Film 2020.mkv"
+make_video "$T/downloads/Mixed Pack/Next Film 2021.mkv.!qB"
+echo "more" >> "$T/downloads/Mixed Pack/Next Film 2021.mkv.!qB"    # the write that is under way
+aged "$T/downloads/Mixed Pack" 10
+run_sorter_default
+check "the finished video is not copied yet" nothing_copied
+check "folder not marked" test ! -e "$T/downloads/.Mixed Pack"
+teardown
+
+echo "default cooldown: a video outside ORIGIN_DIR (an incomplete folder beside it) is never touched"
+setup
+make_video "$T/incomplete/Unfinished Film 2024.mkv"
+make_video "$T/incomplete/Unfinished Pack/Unfinished Show S01E01.mkv"
+aged "$T/incomplete" 1000
+run_sorter_default
+check "nothing copied" nothing_copied
+check "nothing marked in either folder" no_markers
+check "the run itself was clean" test "$status" = 0
+teardown
+
+echo "default cooldown: a processed download is not copied or queued again by later runs"
+setup
+make_video "$T/downloads/Once Film 2020.mkv"
+aged "$T/downloads/Once Film 2020.mkv" 30
+run_sorter_default
+check "copied and marked by the first run" \
+  test -e "$T/movies/Once Film (2020)/Once Film 2020.mkv" -a -e "$T/downloads/.Once Film 2020.mkv"
+touch -t 202001010000 "$T/movies/Once Film (2020)/Once Film 2020.mkv"     # stamp the first copy
+aged "$T/downloads/Once Film 2020.mkv" 90;  run_sorter_default
+aged "$T/downloads/Once Film 2020.mkv" 150; run_sorter_default
+check "found for processing once in three runs" test "$(grep -c 'Files to process' "$T/run.log")" = 1
+check "copied once in three runs" test "$(grep -c '└─ copied' "$T/run.log")" = 1
+check "the first copy was not written again" \
+  test "$(stat -f %m "$T/movies/Once Film (2020)/Once Film 2020.mkv")" = "$(touch -t 202001010000 "$T/ref" && stat -f %m "$T/ref")"
+check "queued for Plex once" test "$(in_state)" = 1
+teardown
+
+echo "default cooldown: a run that finds a live sorter's pidfile exits and copies nothing"
+setup
+make_video "$T/downloads/Locked Film 2020.mkv"
+aged "$T/downloads/Locked Film 2020.mkv" 1000
+echo $$ > "$T/sorter.pid"                             # this test shell: a live pid
+run_sorter_default
+check "nothing copied" nothing_copied
+check "not marked" test ! -e "$T/downloads/.Locked Film 2020.mkv"
+check "exit 0, saying why" test "$status" = 0 && grep -q "instance already running" "$T/run.log"
+check "the other run's pidfile is left in place" test "$(cat "$T/sorter.pid")" = "$$"
+teardown
+
+echo "cooldown precedence: config.local.sh, then the environment, then the default in config.sh"
+setup
+make_video "$T/downloads/Env Film 2020.mkv"
+aged "$T/downloads/Env Film 2020.mkv" 20
+run_sorter 10
+check "an environment value (10) beats the default: copied at 20s" test -e "$T/movies/Env Film (2020)/Env Film 2020.mkv"
+teardown
+setup
+echo 'SETTLE_SECONDS=120' >> "$T/config.sh"
+make_video "$T/downloads/Local Film 2020.mkv"
+aged "$T/downloads/Local Film 2020.mkv" 60
+run_sorter_default
+check "a config-file value (120) beats the default: not copied at 60s" nothing_copied
+run_sorter 10
+check "a config-file value (120) beats the environment (10): not copied at 60s" nothing_copied
+check "not marked" test ! -e "$T/downloads/.Local Film 2020.mkv"
+aged "$T/downloads/Local Film 2020.mkv" 120
+run_sorter 10
+check "copied once the config-file value is reached" test -e "$T/movies/Local Film (2020)/Local Film 2020.mkv"
+teardown
+
+echo "tracked defaults: config.sh alone gives SETTLE_SECONDS=30 and REFRESH_SETTLE=180"
+setup
+: > "$T/empty_config.sh"
+defaults=$(env -i HOME="$T" PATH=/usr/bin:/bin VIDEO_SORTER_CONFIG="$T/empty_config.sh" \
+  bash -c 'source "$1"; echo "SETTLE_SECONDS=$SETTLE_SECONDS REFRESH_SETTLE=$REFRESH_SETTLE"' _ "$ROOT/config.sh")
+check "SETTLE_SECONDS defaults to 30" test "${defaults%% *}" = "SETTLE_SECONDS=30"
+check "REFRESH_SETTLE still defaults to 180" test "${defaults##* }" = "REFRESH_SETTLE=180"
 teardown
 
 # --- plex_refresh, against the stub Plex ---
