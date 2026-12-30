@@ -11,6 +11,10 @@
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 SCRIPT="$ROOT/video_sorter.sh"
+# Never the real notifier: a test that sets no NOTIFY_CMD of its own inherits this empty one
+# (config.sh only fills it in when it is unset). On 2026-12-30 the cooldown tests, which ran
+# without it, posted five fixture copies to the real #nick-media.
+export NOTIFY_CMD=""
 REFRESH="$ROOT/plex_refresh"
 PASS=0
 FAIL=0
@@ -250,7 +254,7 @@ aged() {  # aged <entry> <seconds>: "now" is that long after the entry last chan
 run_sorter_default() {
   env -u SETTLE_SECONDS PATH="$T/bin:$PATH" \
   ORIGIN_DIR="$T/downloads" TV_DESTINATION="$T/tv" MOVIE_DESTINATION="$T/movies" \
-  PIDFILE="$T/sorter.pid" VIDEO_SORTER_CONFIG="$T/config.sh" \
+  PIDFILE="$T/sorter.pid" VIDEO_SORTER_CONFIG="$T/config.sh" NOTIFY_CMD="${NOTIFY-}" \
   REFRESH_SETTLE="${SETTLE:-180}" STATE_DIR="$T/state" PLEX_REFRESH_NOW="$NOW" PLEX_REFRESH_FIXTURE=1 \
     "$SCRIPT" >> "$T/run.log" 2>&1
   status=$?
