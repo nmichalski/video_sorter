@@ -17,14 +17,19 @@ FAIL=0
 TAB=$'\t'
 
 setup() {
-  T=$(mktemp -d)
+  T=$(mktemp -d "${TMPDIR:-/tmp}/video-sorter-test.XXXXXX")
   T=$(cd "$T" && pwd -P)
   mkdir -p "$T/downloads" "$T/tv" "$T/movies" "$T/audio" "$T/bin" "$T/state" "$T/plexlog"
   for f in plex_calls looping late_copy plex_down curl_args curl_stdin scanning indexed refresh_requests \
            full_scans lookup_types hang slow count_drift log_mode run.log; do : > "$T/$f"; done
   echo yes > "$T/auto_index"      # a scan request indexes what is in the folder
-  # Stub out macOS banners
-  printf '#!/bin/sh\nexit 0\n' > "$T/bin/osascript"
+  # Stub out macOS banners (each one is a line in $T/banners)
+  printf '#!/bin/sh\nfor a in "$@"; do last="$a"; done\necho "$*" >> "%s/banners"\nexit 0\n' "$T" > "$T/bin/osascript"
+  : > "$T/banners"
+  # Stand-in for landing_page's bin/notify: one line of arguments per call, then the text.
+  printf '#!/bin/sh\nfor a in "$@"; do printf "[%%s]" "$a"; done >> "%s/notify-calls"; echo >> "%s/notify-calls"\ncat >> "%s/notify-texts"; echo >> "%s/notify-texts"\n[ -f "%s/notify-sleep" ] && sleep 5\necho queued\nexit $(cat "%s/notify-code" 2>/dev/null || echo 0)\n' "$T" "$T" "$T" "$T" "$T" "$T" > "$T/notify"
+  chmod +x "$T/notify"
+  : > "$T/notify-calls"; : > "$T/notify-texts"
   cp "$ROOT/tests/stub_plex_curl" "$T/bin/curl"
   # ls -f of a folder named in $T/looping returns the SMB fault: the first
   # names repeated over and over, the rest missing. Everything else is real ls.
@@ -68,6 +73,7 @@ run_sorter() {
   ORIGIN_DIR="$T/downloads" TV_DESTINATION="$T/tv" MOVIE_DESTINATION="$T/movies" \
   PIDFILE="$T/sorter.pid" VIDEO_SORTER_CONFIG="$T/config.sh" SETTLE_SECONDS="$1" \
   REFRESH_SETTLE="${SETTLE:-180}" STATE_DIR="$T/state" PLEX_REFRESH_NOW="$NOW" PLEX_REFRESH_FIXTURE=1 \
+  NOTIFY_CMD="${NOTIFY-}" NOTIFY_TIMEOUT="${NOTIFY_TIMEOUT-30}" \
     "$SCRIPT" >> "$T/run.log" 2>&1
   status=$?
 }
@@ -827,6 +833,64 @@ echo "--check: Plex not answering is no sample"
 check_fixture; echo down > "$T/plex_down"
 run_refresh --check
 check "no sample; exit 1" test "$status" = 1 -a "$(gate gate-1)" = "no sample" -a "$(gate gate-2)" = "no sample"
+teardown
+
+notices() { wc -l < "$T/notify-calls" | tr -d ' '; }
+banners() { wc -l < "$T/banners" | tr -d ' '; }
+
+echo "with the Slack route on, a copied movie is one routine notice on the media route, not a banner"
+setup
+make_video "$T/downloads/Tom & Jerry 2021.mkv"
+NOTIFY="$T/notify" run_sorter 0
+check "copied" test -e "$T/movies/Tom & Jerry (2021)/Tom & Jerry 2021.mkv"
+key=$(/sbin/md5 -q -s "$T/movies/Tom & Jerry (2021)/Tom & Jerry 2021.mkv"); folder=$(/sbin/md5 -q -s "$T/movies/Tom & Jerry (2021)")
+check "one notice: route media, keyed by the NAS path and size, the movie folder's thread, no action" \
+  test "$(cat "$T/notify-calls")" = "[post][--route][media][--key][video_sorter:$key:11534336][--thread][video_sorter:movie:$folder]"
+check "it names the file, Slack markup escaped" grep -qF ':movie_camera: video_sorter copied `Tom &amp; Jerry 2021.mkv` to the NAS (New Movies)' "$T/notify-texts"
+check "no banner, nothing logged about it" test "$(banners)" = 0 -a "$(grep -c 'notice not queued' "$T/run.log")" = 0
+NOTIFY="$T/notify" run_sorter 0
+check "a second run: no second notice" test "$(notices)" = 1
+teardown
+
+echo "episodes of one show on one day share a thread"
+setup
+make_video "$T/downloads/Show S01/Show S01E01.mkv"
+make_video "$T/downloads/Show S01/Show S01E02.mkv"
+NOTIFY="$T/notify" run_sorter 0
+check "two notices, two keys" test "$(notices)" = 2 -a "$(cut -d']' -f5 "$T/notify-calls" | sort -u | wc -l | tr -d ' ')" = 2
+check "one thread: the show and today" test "$(grep -c "\[video_sorter:tv:$(/sbin/md5 -q -s Show):$(/bin/date +%F)\]" "$T/notify-calls")" = 2
+check "they say TV Shows" test "$(grep -c 'to the NAS (TV Shows)' "$T/notify-texts")" = 2
+teardown
+
+echo "Slack route off (notify exit 3): the banner, as before, quietly"
+setup
+make_video "$T/downloads/Some Movie 2019.mkv"
+echo 3 > "$T/notify-code"
+NOTIFY="$T/notify" run_sorter 0; sleep 0.3
+check "asked, then the banner, nothing logged" test "$(notices)" = 1 -a "$(banners)" = 1 -a "$(grep -c 'notice not queued' "$T/run.log")" = 0
+teardown
+
+echo "the notifier failing: the banner, and a line in the log; the copy still counts"
+setup
+make_video "$T/downloads/Some Movie 2019.mkv"
+echo 1 > "$T/notify-code"
+NOTIFY="$T/notify" run_sorter 0; sleep 0.3
+check "banner, logged, marked processed" test "$(banners)" = 1 -a "$(grep -c 'notice not queued (exit 1' "$T/run.log")" = 1 -a -e "$T/downloads/.Some Movie 2019.mkv"
+teardown
+
+echo "the notifier hanging: cut off, the banner instead"
+setup
+make_video "$T/downloads/Some Movie 2019.mkv"
+: > "$T/notify-sleep"
+began=$(/bin/date +%s); NOTIFY="$T/notify" NOTIFY_TIMEOUT=1 run_sorter 0; took=$(( $(/bin/date +%s) - began )); sleep 0.3
+check "within a few seconds, banner, logged" test "$took" -lt 4 -a "$(banners)" = 1 -a "$(grep -c 'notice not queued' "$T/run.log")" = 1
+teardown
+
+echo "no notifier configured (NOTIFY_CMD empty): banners only, as before"
+setup
+make_video "$T/downloads/Some Movie 2019.mkv"
+run_sorter 0; sleep 0.3
+check "banner, nothing asked" test "$(banners)" = 1 -a "$(notices)" = 0
 teardown
 
 echo

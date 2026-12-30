@@ -17,6 +17,16 @@ Year-based seasons (e.g. `S1952E08`) are supported.
 | `dot_file_cleanup.sh` | **Active.** Run by cron every minute; removes stale dot-file markers. |
 | `video_sorter.rb`, `dot_file_cleanup.rb` | **Defunct.** Superseded by the `.sh` versions; kept for reference only. |
 
+## Notices
+
+Each file copied to the NAS is one routine notice in Slack's private `#nick-media` (`C0D10R0P08J`),
+queued through `~/Code/landing_page/bin/notify` (its README, "Slack notices"): no mention of Nick,
+one thread per movie folder and one per show a day, keyed by the file's NAS path and size so a
+download retried after a failed copy is never announced twice. While the notifier's `media` route
+is off (it exits 3), or it fails or takes over 30 seconds, the macOS banner "Copied <file>" is
+shown instead, as before. `NOTIFY_CMD=""` (environment or `config.local.sh`) means banners only.
+Since 2026-12-30.
+
 ## Setup
 
 ```sh

@@ -63,6 +63,31 @@ queue_refresh() {
   echo "$file" >> "${STATE_DIR}/refresh_pending_${section_id}"
 }
 
+# Says one copy happened: a routine notice on the notifier's media route (#nick-media,
+# no mention of Nick; one thread per movie folder and one per show a day; keyed by the
+# file's NAS path and size, so a download retried after a failed copy is not announced
+# twice), or the macOS banner while that route is off (exit 3) or the notifier fails or
+# takes over 30 seconds (it is a local file write, so it should never).
+announce() {
+  local filename="$1" target="$2" kind="$3" show="$4" thread key text code=1 shown
+  if [ -n "$NOTIFY_CMD" ]; then
+    key="video_sorter:$(/sbin/md5 -q -s "$target"):$(stat -f%z "$target" 2>/dev/null)"
+    if [ "$kind" = tv ]; then
+      thread="video_sorter:tv:$(/sbin/md5 -q -s "$show"):$(date +%F)"
+    else
+      thread="video_sorter:movie:$(/sbin/md5 -q -s "$(dirname "$target")")"
+    fi
+    shown=$(printf '%s' "$filename" | sed -e 's/&/\&amp;/g' -e 's/</\&lt;/g' -e 's/>/\&gt;/g')   # Slack markup
+    text=":movie_camera: video_sorter copied \`${shown}\` to the NAS ($( [ "$kind" = tv ] && echo "TV Shows" || echo "New Movies" ))"
+    printf '%s' "$text" | /usr/bin/perl -e 'alarm shift; exec @ARGV or exit 127' "${NOTIFY_TIMEOUT:-30}" \
+      "$NOTIFY_CMD" post --route media --key "$key" --thread "$thread" > /dev/null 2> "${STATE_DIR}/.notify.err"
+    code=$?
+    [ "$code" -eq 0 ] && return 0
+    [ "$code" -eq 3 ] || log "notice not queued (exit ${code}: $(tail -1 "${STATE_DIR}/.notify.err" 2>/dev/null | cut -c1-200)); banner instead"
+  fi
+  osascript -e "display notification \"Copied ${filename}\" with title \"Video Sorter\"" 2>/dev/null &
+}
+
 # Seconds since anything in the entry (itself, files, subfolders) last changed
 seconds_since_last_change() {
   local newest
@@ -182,10 +207,9 @@ for entry in "${ORIGIN_DIR}"/*; do
       log "└─ already on the NAS at the same size; skipped"
     elif [ -n "$destination" ] && [ -d "$destination" ] && cp "$video_file" "${destination}/"; then
       log "└─ copied"
-      osascript -e "display notification \"Copied ${filename}\" with title \"Video Sorter\"" 2>/dev/null &
       case "$destination" in
-        "$MOVIE_DESTINATION"/*) queue_refresh "$PLEX_MOVIE_SECTION" "$target" ;;
-        *) queue_refresh "$PLEX_TV_SECTION" "$target" ;;
+        "$MOVIE_DESTINATION"/*) queue_refresh "$PLEX_MOVIE_SECTION" "$target"; announce "$filename" "$target" movie ;;
+        *) queue_refresh "$PLEX_TV_SECTION" "$target"; announce "$filename" "$target" tv "$show_title" ;;
       esac
     else
       log "└─ ERROR: copy failed for ${filename}"

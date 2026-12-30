@@ -25,6 +25,10 @@ MIN_SIZE_BYTES=$((10 * 1024 * 1024))  # 10MB — skip tiny clips (short cartoons
 # does the waiting and the asking; its queue and state are kept in STATE_DIR.
 : "${REFRESH_SETTLE:=180}"
 : "${STATE_DIR:=$HOME/.local/state/video_sorter}"
+# Each copy is one routine notice in Slack (#nick-media) through landing_page's notifier
+# (README there, "Slack notices"); the macOS banner while its media route is off or the
+# notifier cannot take it. Empty = banners only.
+: "${NOTIFY_CMD=$HOME/Code/landing_page/bin/notify}"
 
 CONFIG_FILE="${VIDEO_SORTER_CONFIG:-$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/config.local.sh}"
 [ -f "$CONFIG_FILE" ] && source "$CONFIG_FILE"
