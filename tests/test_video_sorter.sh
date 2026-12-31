@@ -897,6 +897,81 @@ run_sorter 0; sleep 0.3
 check "banner, nothing asked" test "$(banners)" = 1 -a "$(notices)" = 0
 teardown
 
+# --- all copies first, then Plex (2026-12-31: a scan's follow-up analysis read broke the next copy) ---
+
+echo "a second download copied before the first was announced: Plex hears nothing until the settle time after the last copy"
+setup
+make_video "$T/downloads/First Film 2020.mkv"
+A="$T/movies/First Film (2020)/First Film 2020.mkv"
+B="$T/movies/Second Film (2021)/Second Film 2021.mkv"
+run_sorter 0
+later 100; make_video "$T/downloads/Second Film 2021.mkv"; run_sorter 0
+check "both copied" test -e "$A" -a -e "$B"
+later 100; run_sorter 0
+check "200s after the first copy but 100s after the last: nothing asked of Plex" test "$(requests 1)" = 0
+later 81; run_sorter 0
+check "settle time after the last copy: Plex is asked" test "$(requests 1)" = 1
+later 5; run_sorter 0; later 5; run_sorter 0; later 5; run_sorter 0
+check "both films end up indexed, one request per folder" \
+  test "$(events indexed "$A")" = 1 -a "$(events indexed "$B")" = 1 -a "$(requests 1)" = 2
+check "no whole-library scan" no_whole_scan
+teardown
+
+echo "while the sorter is in the middle of a copy, a ready file from any queue waits"
+setup
+F="$T/movies/Ready Film (2026)/Ready.Film.2026.mkv"
+queue_ready 1 "$F"
+sleep 300 & COPIER=$!
+echo "$COPIER" > "$T/state/copying"
+run_refresh
+check "nothing asked during the copy, file kept" test "$(requests 1)" = 0 -a "$(in_state)" = 1 -a "$status" = 0
+check "the log says why" grep -q "copy" "$T/run.log"
+kill "$COPIER" 2>/dev/null; wait "$COPIER" 2>/dev/null
+rm -f "$T/state/copying"; echo "$NOW" > "$T/state/last_copy_at"
+later 100; run_refresh
+check "nothing asked 100s after the copy ended" test "$(requests 1)" = 0
+later 81; run_refresh
+check "asked once the settle time has passed" test "$(requests 1 "$T/movies/Ready Film (2026)")" = 1
+teardown
+
+echo "a copy marker left by a sorter that died does not hold the queue for ever"
+setup
+F="$T/movies/Ready Film (2026)/Ready.Film.2026.mkv"
+queue_ready 1 "$F"
+sleep 0 & DEAD=$!; wait "$DEAD"
+echo "$DEAD" > "$T/state/copying"
+run_refresh
+check "asked despite the stale marker" test "$(requests 1)" = 1
+teardown
+
+echo "a file already asked for is not given up on, or asked for again, while copies hold the queue"
+setup
+: > "$T/auto_index"
+F="$T/movies/Slow Film (2026)/Slow.Film.2026.mkv"
+queue_ready 1 "$F"
+run_refresh
+check "asked once" test "$(requests 1)" = 1
+sleep 300 & COPIER=$!
+echo "$COPIER" > "$T/state/copying"
+later 700; run_refresh
+check "15 minutes of copying later: no further request, not given up" \
+  test "$(requests 1)" = 1 -a "$(events not_indexed)" = 0 -a "$(in_state)" = 1 -a "$status" = 0
+kill "$COPIER" 2>/dev/null; wait "$COPIER" 2>/dev/null
+rm -f "$T/state/copying"; echo "$NOW" > "$T/state/last_copy_at"
+later 181; run_refresh
+check "after the hold: still kept, the wait is not counted against it" test "$(events not_indexed)" = 0 -a "$(in_state)" = 1
+later 60; run_refresh
+check "the retry comes a minute after the hold ended" test "$(requests 1)" = 2
+teardown
+
+echo "the sorter leaves no copy marker behind, and records when its last copy ended"
+setup
+make_video "$T/downloads/Some Movie 2019.mkv"
+run_sorter 0
+check "no marker after the run" test ! -e "$T/state/copying"
+check "last copy time recorded on the tests' clock" test "$(cat "$T/state/last_copy_at" 2>/dev/null)" = "$NOW"
+teardown
+
 echo
 echo "$PASS passed, $FAIL failed"
 [ "$FAIL" -eq 0 ]

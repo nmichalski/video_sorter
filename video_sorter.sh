@@ -63,6 +63,22 @@ queue_refresh() {
   echo "$file" >> "${STATE_DIR}/refresh_pending_${section_id}"
 }
 
+# One copy to the NAS. While it runs STATE_DIR/copying holds this run's pid, and when it
+# ends (copied or failed) STATE_DIR/last_copy_at gets the time. plex_refresh asks Plex
+# nothing while the first exists or until REFRESH_SETTLE seconds after the second: a
+# Plex scan and the analysis that follows it read from the NAS for minutes, and on
+# 2026-12-31 those reads broke the copies still running (Ichabod, Dumbo).
+copy_to_nas() {
+  local status
+  mkdir -p "$STATE_DIR"
+  echo $$ > "${STATE_DIR}/copying"
+  cp "$1" "$2/"
+  status=$?
+  echo "${PLEX_REFRESH_NOW:-$(date +%s)}" > "${STATE_DIR}/last_copy_at"
+  rm -f "${STATE_DIR}/copying"
+  return $status
+}
+
 # Says one copy happened: a routine notice on the notifier's media route (#nick-media,
 # no mention of Nick; one thread per movie folder and one per show a day; keyed by the
 # file's NAS path and size, so a download retried after a failed copy is not announced
@@ -142,7 +158,7 @@ if [ -f "$PIDFILE" ] && kill -0 "$(cat "$PIDFILE")" 2>/dev/null; then
   exit 0
 fi
 echo $$ > "$PIDFILE"
-trap 'rm -f "$PIDFILE"' EXIT
+trap 'rm -f "$PIDFILE"; [ "$(cat "${STATE_DIR}/copying" 2>/dev/null)" = "$$" ] && rm -f "${STATE_DIR}/copying"' EXIT
 
 # --- Main ---
 
@@ -205,7 +221,7 @@ for entry in "${ORIGIN_DIR}"/*; do
     target="${destination}/${filename}"
     if [ -f "$target" ] && [ "$(stat -f%z "$target")" = "$(stat -f%z "$video_file")" ]; then
       log "└─ already on the NAS at the same size; skipped"
-    elif [ -n "$destination" ] && [ -d "$destination" ] && cp "$video_file" "${destination}/"; then
+    elif [ -n "$destination" ] && [ -d "$destination" ] && copy_to_nas "$video_file" "$destination"; then
       log "└─ copied"
       case "$destination" in
         "$MOVIE_DESTINATION"/*) queue_refresh "$PLEX_MOVIE_SECTION" "$target"; announce "$filename" "$target" movie ;;

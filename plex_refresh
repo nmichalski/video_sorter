@@ -16,6 +16,8 @@
 #   3. A file is ready when its size is not zero and is the size seen on an earlier
 #      call at least REFRESH_SETTLE seconds ago, and its folder and the library's top
 #      folder list it with no repeated names. Nothing here sleeps.
+#      And nothing is asked while video_sorter.sh is copying, or until REFRESH_SETTLE
+#      seconds after its last copy ended: all copies first, then Plex (copies_hold?).
 #   4. Asks Plex to scan the file's folder (refresh?path=), never the whole library:
 #      one outstanding request per folder, none while Plex says that library is
 #      scanning, one request per library per pass.
@@ -444,7 +446,55 @@ class Pass
     return plex_down unless sections
 
     plex_back
-    read_back(sections) && request_scans(sections)
+    held = copies_hold?
+    read_back(sections, held) && (held || request_scans(sections))
+  end
+
+  # All copies first, then Plex. A scan makes Plex read the new film from the NAS for
+  # minutes afterwards (analysis jobs), and on 2026-12-31 those reads broke the copy
+  # that was still running, three times. So nothing is asked of Plex while
+  # video_sorter.sh is copying (STATE_DIR/copying holds its pid) or until REFRESH_SETTLE
+  # seconds after its last copy ended (STATE_DIR/last_copy_at). When the hold ends, a
+  # file that had already been asked for starts its retry clock again from that moment.
+  def copies_hold?
+    reason = copy_hold_reason
+    if reason
+      @state["copy_hold"] = true
+      log_held "#{reason}; Plex is asked nothing until #{@cfg['settle'].round}s after the last copy (#{@entries.length} file(s) wait)"
+      save
+      return true
+    end
+    return false unless @state.delete("copy_hold")
+
+    @entries.each_value do |e|
+      next unless e["first_request_at"]
+
+      e["first_request_at"] = e["last_request_at"] = @now
+      e["requests"] = 1
+    end
+    save
+    false
+  end
+
+  def copy_hold_reason
+    return "video_sorter is copying to the NAS" if copy_running?
+
+    last = Float(File.read(File.join(@dir, "last_copy_at")).strip) rescue nil
+    since = last && @now - last
+    "video_sorter's last copy ended #{since.round}s ago" if since && since >= 0 && since < @cfg["settle"]
+  end
+
+  # A marker whose process is gone (the sorter was killed mid-copy) holds nothing.
+  def copy_running?
+    pid = Integer(File.read(File.join(@dir, "copying")).strip) rescue nil
+    return false unless pid && pid > 0
+
+    Process.kill(0, pid)
+    true
+  rescue Errno::EPERM
+    true
+  rescue SystemCallError
+    false
   end
 
   # Plex not answering is not the file's fault: entries stay, and the time Plex was
@@ -471,7 +521,7 @@ class Pass
     save
   end
 
-  def read_back(sections)
+  def read_back(sections, held = false)
     @entries.values.each do |e|
       next unless e["first_request_at"]
       return false if over_budget?
@@ -483,7 +533,7 @@ class Pass
         log "indexed #{e['path']} (#{(@now - e['first_request_at'].to_f).round}s after the first request, #{e['requests']} request(s))"
         event("indexed", e)
         drop(e)
-      elsif @now - e["first_request_at"].to_f >= GIVE_UP_AFTER
+      elsif !held && @now - e["first_request_at"].to_f >= GIVE_UP_AFTER
         log "NOT INDEXED: #{e['path']} after #{e['requests']} request(s) in #{GIVE_UP_AFTER / 60} minutes; dropped, left to Plex's own scan"
         event("not_indexed", e)
         drop(e)

@@ -64,6 +64,18 @@ real Plex behaves; `plex_refresh --check` below is for that.
   got a looping SMB listing (the first 500 names repeated 16 times) and dropped the movies it
   couldn't see, because Plex's "empty trash automatically" is on. See `automount_nas_shares`'
   `nas-listing-watch`.
+- **All copies first, then Plex.** While the sorter is copying a file to the NAS, and until
+  `REFRESH_SETTLE` seconds after its last copy ended, `plex_refresh` asks Plex for nothing, for any
+  queue. Why: a scan makes Plex read the new film from the NAS for minutes afterwards ("Detecting
+  Voice Activity" and other analysis), and on 2026-12-31 three copies failed while such a read
+  ran beside them (3 of 3; the one clean copy had none): the Mac dropped and reconnected its SMB
+  session (Ichabod at 04:22, Dumbo twice) and left files on the NAS that could not be opened until the
+  shares were remounted. The sorter marks a running copy with its pid in
+  `~/.local/state/video_sorter/copying` and writes the time each copy ends to `last_copy_at`.
+  Not covered: a copy that starts while Plex is analysing for any other reason (an earlier,
+  already announced batch, or Plex's own schedule). Both Dumbo failures were of that kind, so this
+  rule alone would not have prevented them. With `REFRESH_SETTLE=15` (the live setting) the hold
+  after the last copy is only 15 seconds.
 - Other jobs use the same queue: append one host path per line to `refresh_pending_<section>`
   (`~/Code/arr-stack/bin/arr-import-watch` does this for what Radarr and Sonarr import, and
   `bin/books-file-audiobooks` for section 17). `plex_refresh` stays the only thing that asks Plex
@@ -91,6 +103,11 @@ What a pass does:
 3. **Ready?** A file is ready when its size is not zero and is the size seen on an earlier call at
    least `REFRESH_SETTLE` seconds before (default 180), and its own folder and the library's top
    folder list it with no repeated names ("held back" in the log otherwise).
+   **Copies hold everything:** nothing is asked while `copying` names a live process or until
+   `REFRESH_SETTLE` seconds after the time in `last_copy_at` ("Plex is asked nothing until ..."
+   in the log). A `copying` file whose process is gone holds nothing. Readbacks go on during a
+   hold; retries and the 10-minute give-up do not, and a file that had already been asked for
+   starts its retry clock again when the hold ends.
 4. **Scan.** `refresh?path=<the file's folder>`. One outstanding request per folder, none while
    Plex reports that library scanning, one request per library per pass. **There is no
    whole-library request anywhere in the code.** A file sitting directly in a library's top
@@ -116,13 +133,16 @@ Files in `~/.local/state/video_sorter/`:
 | `refresh_pending_<section>` | the queue: one host path per line, appended by anyone |
 | `refresh_state.json` | files under way: sizes seen, when listed, when asked |
 | `refresh_events.tsv` | `<UTC time><TAB><event><TAB><section><TAB><path as queued>`; events `listed`, `refresh_requested` (one per request, so retries show), `indexed`, `not_indexed`, `not_requested` |
+| `copying` | pid of the `video_sorter.sh` run that is copying a file to the NAS right now |
+| `last_copy_at` | epoch second the sorter's last copy ended (copied or failed) |
 | `gates.jsonl` | results of `plex_refresh --check` |
 
 ### Settings
 
 In `config.local.sh` (see `config.local.sh.example`):
 
-- `REFRESH_SETTLE` — seconds a file's size must stay the same before Plex is asked. Default 180.
+- `REFRESH_SETTLE` — seconds a file's size must stay the same before Plex is asked, and seconds
+  after the sorter's last copy before Plex is asked for anything. Default 180.
   `REFRESH_SETTLE=15` is what brings import-to-Plex under a minute; set it only after gate 1 below
   has passed. `REFRESH_DELAY` is gone and is ignored if still set.
 - `SETTLE_SECONDS` — the download cooldown: seconds nothing in a `completed_downloads` item may
