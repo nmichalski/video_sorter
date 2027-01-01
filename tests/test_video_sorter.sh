@@ -972,6 +972,37 @@ check "no marker after the run" test ! -e "$T/state/copying"
 check "last copy time recorded on the tests' clock" test "$(cat "$T/state/last_copy_at" 2>/dev/null)" = "$NOW"
 teardown
 
+# dot_file_cleanup.sh, pointed at the test folder (it takes ORIGIN_DIR and its pid file from the environment)
+run_cleanup() {
+  ORIGIN_DIR="$T/downloads" DOT_FILE_CLEANUP_PIDFILE="$T/dot_file_cleanup.pid" \
+    "$ROOT/dot_file_cleanup.sh" > "$T/run.log" 2>&1
+}
+
+echo "dot_file_cleanup: a sorter marker whose download is gone is removed, one whose download is there is kept"
+setup
+: > "$T/downloads/.Gone Movie 2020"
+mkdir -p "$T/downloads/Kept Movie 2021"; : > "$T/downloads/.Kept Movie 2021"
+: > "$T/downloads/Kept.Single.File.2022.mkv"; : > "$T/downloads/.Kept.Single.File.2022.mkv"
+run_cleanup
+check "stale marker removed" test ! -e "$T/downloads/.Gone Movie 2020"
+check "marker of a folder kept" test -e "$T/downloads/.Kept Movie 2021"
+check "marker of a single file kept" test -e "$T/downloads/.Kept.Single.File.2022.mkv"
+teardown
+
+echo "dot_file_cleanup: qBittorrent's part file (.<infohash>.parts) is never removed"
+# libtorrent keeps the data of deselected files that share a piece with wanted files in
+# .<infohash>.parts in the save path. Deleting it put "Walt Disney Movie Collection 1080p Part 1"
+# into the error state on 2026-12-31 and 2027-01-01 (MAC-35).
+setup
+printf 'part-file-data' > "$T/downloads/.bf0b5a560e5a6a1db560f42574c22b2b7b68ee27.parts"
+: > "$T/downloads/.Gone Movie 2020"
+run_cleanup
+check "part file still there, content unchanged" \
+  test "$(cat "$T/downloads/.bf0b5a560e5a6a1db560f42574c22b2b7b68ee27.parts" 2>/dev/null)" = "part-file-data"
+check "the stale marker beside it is still removed" test ! -e "$T/downloads/.Gone Movie 2020"
+check "the part file is not logged as deleted" sh -c "! grep -q 'parts' '$T/run.log'"
+teardown
+
 echo
 echo "$PASS passed, $FAIL failed"
 [ "$FAIL" -eq 0 ]

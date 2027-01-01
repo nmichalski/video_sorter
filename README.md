@@ -14,7 +14,7 @@ Year-based seasons (e.g. `S1952E08`) are supported.
 | `video_sorter.sh` | **Active.** Run by cron every minute. |
 | `plex_refresh` | **Active.** Tells Plex about new files, one folder at a time. Run by `video_sorter.sh` at the end of each run and by `~/Code/arr-stack/bin/arr-import-watch` every 5 seconds. |
 | `config.sh` | Settings shared by the two above; loads `config.local.sh`. |
-| `dot_file_cleanup.sh` | **Active.** Run by cron every minute; removes stale dot-file markers. |
+| `dot_file_cleanup.sh` | **Active.** Run by cron every minute; removes stale dot-file markers. Never removes qBittorrent's part files (`.<infohash>.parts`, see Notes). |
 | `video_sorter.rb`, `dot_file_cleanup.rb` | **Defunct.** Superseded by the `.sh` versions; kept for reference only. |
 
 ## Notices
@@ -86,6 +86,10 @@ real Plex behaves; `plex_refresh --check` below is for that.
   whatever its case). That keeps New Movies under 500 entries, the size the macOS SMB listing fault has
   needed. TV episodes still go to `Show/Season NN`.
 - Files with the word "sample" in their path, or under 10MB, are skipped as samples.
+- `dot_file_cleanup.sh` removes a marker once its download is gone from `completed_downloads`. It skips
+  `.*.parts` files: those are libtorrent part files, which hold the parts of deselected files that share a
+  piece with wanted ones. Deleting one sends the torrent into qBittorrent's error state
+  ("partfile_read ... Bad file descriptor"); that happened on 2026-12-31 and 2027-01-01 (MAC-35).
 
 ## plex_refresh
 
